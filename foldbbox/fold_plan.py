@@ -60,7 +60,8 @@ def default_plan() -> dict:
         "name": "Reference video",
         "sheet": {"w": 2280.0, "l": 2540.0, "t": 0.35},
         "board": {"w": 225.0, "l": 420.0, "t": 2.0, "dx": 0.0, "dy": 0.0, "turned": False, "foldable": True},
-        "cloth": {"model": "cad", "loft": 1.0, "bend": 1.0, "press_kpa": 3.0, "loft_free": 2.0, "res": 0.0},
+        "cloth": {"model": "cad", "loft": 1.0, "bend": 1.0, "press_kpa": 3.0, "loft_free": 2.0, "res": 0.0,
+                  "press_flat": True},
         "steps": [{"kind": "half", "side": "right"}, {"kind": "board"},
                   {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "y", "method": "roll"},
                   {"kind": "half", "side": "back"}],
@@ -220,13 +221,58 @@ def k_sample_max(R: wp.array2d(dtype=float), ox: float, oy: float, cell: float, 
     wp.atomic_max(out, 0, sample(R, ox, oy, cell, q[t][0], q[t][1]))
 
 
+def press_flat(g: WarpFold):
+    """Close the air left in a grid packet when a stiff bundle was lifted over a partial layer.
+    In every column the flat material drops onto what is under it: same order, same thickness, so nothing can
+    pass through anything. Bends follow the two layers they join."""
+    A = {k: getattr(g, k).numpy() for k in ("ix", "iy", "w", "zb", "th", "b_theta", "b_r", "b_zdir")}
+    col = (A["ix"].astype(np.int64) + g.ox) * g.gy + A["iy"] + g.oy
+    zb, th = A["zb"].astype(np.float64), A["th"].astype(np.float64)
+    f = np.flatnonzero(A["w"] == 1)
+    f = f[np.lexsort((zb[f], col[f]))]
+    c, t = col[f], th[f]
+    first = np.r_[True, c[1:] != c[:-1]]
+    start = np.flatnonzero(first)
+    run = np.cumsum(t) - t
+    new = run - run[start][np.cumsum(first) - 1]          # thickness below, within the column
+    if np.abs(new - zb[f]).max() < 1e-3:
+        return
+    # height map old -> new per column, as one long table: columns are kept apart by a large offset
+    far = 1.0e4
+    ucol, last = c[start], np.r_[start[1:], len(f)] - 1
+    base = np.arange(len(ucol)) * far
+    row = np.cumsum(first) - 1
+    old_k = np.concatenate([base, row * far + zb[f] + 1e-6, row * far + zb[f] + t, base + zb[f][last] + t[last] + 1e3])
+    new_k = np.concatenate([np.zeros(len(ucol)), new, new + t, new[last] + t[last] + 1e3])
+    o = np.argsort(old_k, kind="stable")
+    old_k, new_k = old_k[o], new_k[o]
+    b = np.flatnonzero(A["w"] == 0)
+    if len(b):
+        r = np.minimum(np.searchsorted(ucol, col[b]), len(ucol) - 1)
+        hit = ucol[r] == col[b]
+        b, r = b[hit], r[hit]
+
+        def move(z):
+            return np.interp(r * far + np.maximum(z, 0.0), old_k, new_k)
+        mid = zb[b] + 0.5 * th[b]
+        span = 2.0 * A["b_r"][b] * A["b_zdir"][b]          # from the layer at theta 0 to the one at theta 1
+        z0, z1 = move(mid - A["b_theta"][b] * span), move(mid + (1.0 - A["b_theta"][b]) * span)
+        zb[b] = z0 + A["b_theta"][b] * (z1 - z0) - 0.5 * th[b]
+        rad = A["b_r"].copy()
+        rad[b] = np.maximum(0.5 * np.abs(z1 - z0), 0.5 * th[b])
+        g.b_r.assign(rad.astype(np.float32))
+    zb[f] = new
+    g.zb.assign(zb.astype(np.float32))
+
+
 class Packet:
     """The cloth and board during folding, in mm. Uses the grid engine until the first angled fold."""
 
-    def __init__(self, p: Params, foldable: bool, device=None):
+    def __init__(self, p: Params, foldable: bool, device=None, press: bool = False):
         self.p, self.foldable, self.device = p, foldable, device
         self.grid = WarpFold(p, device)
         self.free: LineFold | None = None
+        self.press = press
         self._ext = None
 
     @property
@@ -345,6 +391,8 @@ class Packet:
             for e, n in zip(g.cell_extents(), g.shape):
                 if e[0] < -n or e[1] > 2 * n:
                     raise PlanError("The packet has moved too far across the table. Fold back the other way.")
+            if self.press:
+                press_flat(g)
             line = g.folds[-1]["line_mm"]
             rec = {"axis": axis, "pos": float(line), "far": far, "board": g.folds[-1].get("board")}
         else:
@@ -534,7 +582,8 @@ class PlanRun:
         n_board = sum(s["kind"] == "board" for s in self.plan["steps"])
         if n_board > 1:
             raise PlanError("The board can only be placed once. Remove the extra 'Place the board' step.")
-        pk = self.packet = Packet(p, self.plan["board"]["foldable"], device)
+        pk = self.packet = Packet(p, self.plan["board"]["foldable"], device,
+                                  self.plan["cloth"]["press_flat"])
         self.shape = pk.grid.shape
         self._push(None)
         yield

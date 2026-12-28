@@ -59,12 +59,25 @@ def rgb(h: str):
     return tuple(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5))
 
 
+def slab(shape, offset: int):
+    """Triangles of a grid drawn as a solid sheet: top (vertices 0..n), underside (n..2n) and the walls."""
+    nx, ny = map(int, shape)
+    g = np.arange(nx * ny).reshape(nx, ny)
+    rim = np.concatenate([g[:, 0], g[-1, 1:], g[-2::-1, -1], g[0, -2:0:-1]])
+    nxt = np.roll(rim, -1)
+    walls = np.stack([rim, nxt, nxt + offset, rim, nxt + offset, rim + offset], 1).ravel()
+    top = grid_indices(nx, ny)
+    return np.concatenate([top, top.reshape(-1, 3)[:, ::-1].ravel() + offset, walls]).astype(np.int32)
+
+
 class Geo:
     """One static state on the GPU (metres), made when it is first shown."""
 
-    def __init__(self, st: dict, shape, board_t: float):
-        P = (np.asarray(st["pos"], np.float64) * MM).astype(np.float32)
-        idx = grid_indices(*shape)
+    def __init__(self, st: dict, shape, board_t: float, cloth_t: float):
+        # the engine gives the middle of the cloth; draw it with its real thickness, or layers seem to float
+        M = (np.asarray(st["pos"], np.float64) * MM).astype(np.float32)
+        N = vertex_normals(M, grid_indices(*shape)) * (0.5 * cloth_t * MM)
+        P, idx = np.concatenate([M + N, M - N]).astype(np.float32), slab(shape, len(M))
         self.cloth, self.idx = wp.array(P, dtype=wp.vec3), wp.array(idx, dtype=wp.int32)
         self.cloth_n = wp.array(vertex_normals(P, idx), dtype=wp.vec3)
         self.board = None
@@ -73,12 +86,7 @@ class Geo:
             bx, by = map(int, st["board_shape"])
             off = np.array([0, 0, 0.5 * board_t])
             V = (np.concatenate([B + off, B - off]) * MM).astype(np.float32)
-            g, n = np.arange(len(B)).reshape(bx, by), len(B)
-            rim = np.concatenate([g[:, 0], g[-1, 1:], g[-2::-1, -1], g[0, -2:0:-1]])
-            nxt = np.roll(rim, -1)
-            walls = np.stack([rim, nxt, nxt + n, rim, nxt + n, rim + n], 1).ravel()
-            top = grid_indices(bx, by)
-            F = np.concatenate([top, top.reshape(-1, 3)[:, ::-1].ravel() + n, walls]).astype(np.int32)
+            F = slab((bx, by), len(B))
             self.board, self.board_i = wp.array(V, dtype=wp.vec3), wp.array(F, dtype=wp.int32)
             self.board_n = wp.array(vertex_normals(V, F), dtype=wp.vec3)
         self.ext = np.array(st["bbox_extents_mm"], np.float64) * MM
@@ -341,7 +349,7 @@ class App:
             with np.load(os.path.join(self.job_dir.name, f"{m}.npz")) as z:
                 st = {"pos": z["pos"], "board_pos": z["board_pos"], "board_shape": z["board_shape"],
                       "bbox_extents_mm": z["ext"]}
-                self.shown = (m, Geo(st, z["shape"], self.plan["board"]["t"]), self.job_rows[m]["bbox"])
+                self.shown = (m, Geo(st, z["shape"], self.plan["board"]["t"], self.plan["sheet"]["t"]), self.job_rows[m]["bbox"])
         except OSError as ex:
             self.say(f"Could not load this result: {ex}", True)
             return
@@ -357,11 +365,12 @@ class App:
         else:
             st = self.run.states[self.view_i]
             if self.geo_key is not st:
-                self.geo_key, self.geo = st, Geo(st, self.run.shape, self.run.params.board_t)
+                self.geo_key, self.geo = st, Geo(st, self.run.shape, self.run.params.board_t,
+                                                  float(st["th"][0]))
             geo = self.geo
         # see through: many layers add up, so each one gets fainter the thicker the packet is
         layers = max(1.0, geo.ext[4] / MM / (self.plan["sheet"]["t"] * self.plan["cloth"]["loft"]))
-        geo.draw(self.v, 1.0 if not self.see else max(0.012, 1 - 0.35 ** (1 / layers)))
+        geo.draw(self.v, 1.0 if not self.see else max(0.008, 1 - 0.35 ** (0.5 / layers)))
         self.v.renderer._shadow_extents = 2.5 * geo.radius     # Newton's default suits a 10 m scene
         self.now = geo
         self.draw_next_fold(geo)
@@ -1036,6 +1045,7 @@ class App:
             c[key] = self.number(f"cloth{key}", c[key], unit, 1.0, dec, w)
             ig.same_line()
             self.text(label, INK, wrap=False)
+        c["press_flat"] = ig.checkbox("Press out air gaps after each fold", c["press_flat"])[1]
         opts = [(0.0, f"Automatic ({fp.auto_res(self.plan['sheet']['w'], self.plan['sheet']['l']):g} mm)")] + \
                [(r, f"{r:g} mm") for r in (1.0, 2.0, 2.5, 5.0, 10.0)]
         ig.set_next_item_width(w)
@@ -1082,6 +1092,9 @@ class App:
             for what, v, g in fp.rounding_notes(self.plan):
                 self.text(f"Folded with {what} {self.fmt(g)} instead of {self.fmt(v)}. "
                           "A finer precision avoids this.", MUTED, size=14)
+            if r.packet.free is not None and self.plan["cloth"]["press_flat"]:
+                self.text("Air gaps are not pressed out in plans with angled folds, so the height can read high.",
+                          MUTED, size=14)
         ig.dummy((0, 6 * s))
         if r.states:
             self.ui_top_view()

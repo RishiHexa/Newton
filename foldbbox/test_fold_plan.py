@@ -19,7 +19,7 @@ def plan(steps, sheet=(1000, 800, 1.0), board=(200, 300, 2.0), bend=0.0, res=10.
     d = fp.default_plan()
     d["sheet"] = dict(zip("wlt", map(float, sheet)))
     d["board"].update(dict(zip("wlt", map(float, board))), **board_kw)
-    d["cloth"].update(bend=bend, res=res)
+    d["cloth"].update(bend=bend, res=res, press_flat=False)
     d["steps"] = [s if isinstance(s, dict) else {"kind": s} for s in steps]
     return fp.normalise(d)
 
@@ -46,7 +46,9 @@ def free_at_once(pl):
 
 
 def test_reference_plan_equals_the_original_engine_after_every_fold():
-    r = fp.PlanRun(fp.default_plan()).finish()
+    pl = fp.default_plan()
+    pl["cloth"]["press_flat"] = False      # the original engine leaves the air in
+    r = fp.PlanRun(pl).finish()
     S = simulate_states(Params(), all_stages=True)
     assert r.ok
     old = [s["bbox_extents_mm"] for s in S["stages"]]
@@ -58,10 +60,30 @@ def test_reference_plan_equals_the_original_engine_after_every_fold():
 
 def test_cloth_like_finish_equals_the_original_engine():
     pl = fp.default_plan()
-    pl["cloth"]["model"] = "cloth"
+    pl["cloth"].update(model="cloth", press_flat=False)
     r = fp.PlanRun(pl).finish()
     near(r.states[-1]["bbox_extents_mm"], simulate_states(Params(model="cloth"))["end"]["bbox_extents_mm"], 1e-3)
     assert r.states[-1]["collision"]["fixed"] and len(r.states) == 11
+
+
+def test_pressing_leaves_no_air_and_keeps_the_sheet_whole():
+    single = fp.default_plan()
+    single["sheet"].update(w=1520.0, l=2280.0)
+    del single["steps"][0]
+    for pl, height in ((fp.default_plan(), 46.0), (single, 33.4)):
+        r = fp.PlanRun(pl).finish()
+        g = r.packet.grid
+        ix, iy, zb, th, flat = (getattr(g, k).numpy() for k in ("ix", "iy", "zb", "th", "w"))
+        m = flat == 1
+        col = ix[m] * 100000 + iy[m]
+        o = np.lexsort((zb[m], col))
+        c, lo, t = col[o], zb[m][o], th[m][o]
+        same = c[1:] == c[:-1]
+        near(lo[1:][same], (lo + t)[:-1][same], 1e-2)          # every layer lies on the one below
+        near(r.bbox[2], height, 0.06)
+        near(r.bbox[2], max(np.bincount(np.unique(c, return_inverse=True)[1], t)), 0.05)
+        P = r.states[-1]["pos"].reshape(*r.shape, 3)
+        assert max(np.linalg.norm(np.diff(P, axis=a), axis=2).max() for a in (0, 1)) < 2.5 * r.params.res
 
 
 def test_hand_computed_sharp_folds():

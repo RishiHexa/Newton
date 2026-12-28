@@ -39,6 +39,8 @@ magenta the fold line.
 
 - Height is mostly *number of layers x cloth thickness*. The 0.35 mm default is an estimate from the reference
   video, not a measurement. Measure a pressed stack of the real cloth and divide by the number of layers.
+- The packet is pressed after each fold, so no air stays between layers. Turn this off under *Cloth and accuracy*
+  to see the loose packet. Plans with an angled fold are not pressed yet, so their height can read a little high.
 - Sizes are rounded to the precision grid (5 mm for a bed sheet, finer for small sheets). The app says so when it
   rounds. Choose a finer one under *Cloth and accuracy*.
 - *Compare methods* folds the same plan three ways: exact, cloth-like, and with Newton cloth physics.

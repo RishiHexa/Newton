@@ -60,11 +60,16 @@ magenta the fold line.
   It shows how the packet looks and is not measured against real cloth: the creases are random and
   add 1 to 2.5 mm of height, so take the size from *Finished size*.
 - *Compare methods* folds the same plan three ways: exact, cloth-like, and with Newton cloth physics.
-- Two sliders appear with the live cloth. *Press* (0 to 20 kPa) thins every layer under the load on it; let go and most
-  of the thickness springs back, not all. *Stretch* (0.1 to 20): low is taut and smooth, high is slack and rumpled.
-  *Fabric softness* under *Cloth and accuracy* sets how much of the thickness can be squeezed. None of these change the
-  finished size, which is for the thickness you typed in, under a light hand (1 kPa). The softness, the share that
-  springs back (70 %) and the cloth weight (150 g/m2) are typical values, not measured ones.
+- *Cloth and accuracy* has four sliders for the live cloth. None of them changes the finished size, which is for the
+  thickness you typed in, under a light hand (1 kPa).
+  - *Elasticity*: how far the cloth gives when pulled tight while folding. Let go, free ends shrink back towards the
+    last fold; cloth held between two folds stays stretched and thinner. Elastic cloth also hangs down sooner.
+  - *Packing pressure*: thins every layer under the load on it. Let go and most of the thickness springs back, not all.
+  - *Fabric softness*: how much of the thickness pressure can squeeze.
+  - *Wrinkle height*: looks only, the wrinkles are random.
+
+  The share that springs back (70 %), the cloth weight (150 g/m2), the thinning of stretched cloth and the example
+  values next to the sliders are typical figures, not measured ones.
 - Folds are drawn as nested half ellipses between the layers they join, so layers do not cut through each other.
 - Where the fold leaves a hollow, for example between two end flaps, the layers above are drawn spanning it. Only
   heights inside the packet change, not its size.

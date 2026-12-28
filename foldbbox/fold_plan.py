@@ -55,7 +55,7 @@ class PlanError(ValueError):
 
 # ------------------------------------------------------------------ plan data
 # settings that only the live cloth uses, with their range: they never change the finished size
-LIVE_ONLY = (("stretch", 0.1, 20.0), ("live_kpa", 0.0, 20.0), ("soft", 0.0, 0.8))
+LIVE_ONLY = (("elasticity", 0.0, 30.0), ("live_kpa", 0.0, 20.0), ("soft", 0.0, 0.8), ("wrinkle", 0.0, 8.0))
 
 
 def default_plan() -> dict:
@@ -67,7 +67,8 @@ def default_plan() -> dict:
                   "left": None, "front": None,      # distance from the cloth's edges; None = centred (+ dx, dy)
                   "turned": False, "foldable": True},
         "cloth": {"model": "cad", "loft": 1.0, "bend": 1.0, "press_kpa": 3.0, "loft_free": 2.0, "res": 0.0,
-                  "press_flat": True, "stretch": 1.0, "live_kpa": 1.0, "soft": 0.3},
+                  "press_flat": True, "elasticity": 0.0, "live_kpa": 1.0, "soft": 0.3,
+                  "wrinkle": 1.6},
         "steps": [{"kind": "half", "side": "right"}, {"kind": "board"},
                   {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "y", "method": "roll"},
                   {"kind": "half", "side": "back"}],
@@ -600,6 +601,7 @@ class Packet:
             x = x + np.where(np.moveaxis(by, 0, a), 0.5 * h * np.sign(old - x), 0.0)
             st["pos"][:, a] = np.where(flat, x, old).ravel()
         # the pile each flat point is in; a point inside a fold is in none
+        st["pile_dim"] = int(np.ptp(iy)) + 1
         st["pile"] = np.where(w == 1, (ix - ix.min()) * (np.ptp(iy) + 1) + iy - iy.min(), -1)
         return st
 

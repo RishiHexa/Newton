@@ -414,8 +414,8 @@ def test_layers_do_not_cross_best_and_centred():
     _no_crossings([("best", fp.start_plan(), "cad"), ("centred", fp.centred_plan(), "cad")])
 
 
-def test_stretch_factor_sets_how_far_cloth_hangs_out():
-    """Cloth over the edge of a 20 mm block: the stretchier, the sooner it reaches the table."""
+def test_elastic_cloth_hangs_down_sooner():
+    """Cloth over the edge of a 20 mm block."""
     import cloth_sim
     h, ny = 5.0, 40
     X, Y = np.meshgrid((np.arange(120) + 0.5) * h, (np.arange(ny) + 0.5) * h, indexing="ij")
@@ -423,15 +423,13 @@ def test_stretch_factor_sets_how_far_cloth_hangs_out():
     B = np.stack([X[:40], Y[:40], np.full((40, ny), 10.0)], -1).reshape(-1, 3)
     st = dict(pos=P, board_pos=B, board_shape=(40, ny), flat=np.ones(len(P) + len(B), int))
     out = []
-    for q in (0.4, 1.0, 3.0, 20.0):
-        s = cloth_sim.ClothSim(st, (120, ny), 0.4, 20.0, h, stretch=q, crease=0.0, drift=0.0, loose=0.0)
-        while not s.settled:
-            s.step()
-            s.check()
+    for e in (0.0, 5.0, 30.0):
+        s = cloth_sim.ClothSim(st, (120, ny), 0.4, 20.0, h, elasticity=e, crease=0.0, drift=0.0, loose=0.0)
+        _rest(s)
         z = s.x.numpy()[:s.nc, 2].reshape(120, ny)[:, 20]
         out.append(float(X[np.flatnonzero(z < 1.0)[0], 0] - 200))
-    print("    reaches the table after", out, "mm")
-    assert all(a > b + 10 for a, b in zip(out, out[1:]))
+    print("    reaches the table after", out, "mm at 0, 5, 30 %")
+    assert out[0] > out[1] + 5 > out[2] + 20
 
 
 def _live(r, **kw):
@@ -448,11 +446,30 @@ def _rest(s):
     return s.extents()[4]
 
 
-def test_stretch_factor_shows_in_the_packet():
+def test_wrinkle_height_shows_in_the_packet():
     r = fp.PlanRun(fp.normalise(fp.video_plan())).finish()
-    h = [_rest(_live(r, stretch=q)) for q in (0.1, 1.0, 20.0)]
-    print("    height at stretch 0.1, 1, 20:", np.round(h, 1))
-    assert h[0] + 0.5 < h[1] < h[2] - 5
+    h = [_rest(_live(r, crease=q)) for q in (0.0, 1.6, 8.0)]
+    print("    height at wrinkles of 0, 1.6, 8 mm:", np.round(h, 1))
+    assert h[0] + 0.5 < h[1] < h[2] - 4
+
+
+def test_elastic_cloth_shrinks_back():
+    """Free ends go back by the elastic share, wrapped cloth stays stretched and thin, the board keeps its size."""
+    r = fp.PlanRun(fp.normalise(fp.start_plan())).finish()
+    ends, high = [], []
+    for e in (0.0, 5.0, 20.0):
+        s = _live(r, elasticity=e, crease=0.0, drift=0.0)
+        high.append(_rest(s))
+        X = s.x.numpy()[:s.nc].reshape(*s.shape, 3)
+        size = s.extents()
+        cut = np.r_[X[0, :, 0], X[-1, :, 0]]
+        edge = min(abs(np.median(cut) - size[0]), abs(np.median(cut) - size[1]))
+        ends.append(float(edge))
+        print("   ", e, "% height", round(high[-1], 1), "sheet end to packet edge", round(edge, 1),
+              "size", round(size[1] - size[0], 1), round(size[3] - size[2], 1))
+        assert np.isfinite(X).all() and abs(size[1] - size[0] - 227.8) < 3 and abs(size[3] - size[2] - 220.2) < 3
+    assert high[0] > high[1] + 0.3 > high[2] + 1.0
+    assert ends[0] + 4 < ends[1] < ends[2] - 10
 
 
 def test_press_thins_the_cloth_and_it_springs_back():

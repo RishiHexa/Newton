@@ -225,9 +225,8 @@ class LiveGeo(Geo):
     """The folded sheet as live cloth: advance() once per frame."""
     rgb = tuple(0.72 * c for c in CLOTH_RGB)        # less bright, so the creases show
 
-    def __init__(self, st: dict, shape, board_t: float, cloth_t: float, res: float, stretch: float = 1.0,
-                 soft: float = 0.0, press: float = 1.0):
-        self.sim = s = cloth_sim.ClothSim(st, shape, cloth_t, board_t, res, stretch=stretch, soft=soft, press=press)
+    def __init__(self, st: dict, shape, board_t: float, cloth_t: float, res: float, **fabric):
+        self.sim = s = cloth_sim.ClothSim(st, shape, cloth_t, board_t, res, **fabric)
         flat = st.get("flat")
         f = (None, None) if flat is None else (flat[:s.nc], flat[s.nc:])
         folds, self.exact_h = bends.Bends(st, shape, cloth_t, board_t, res), st["bbox_extents_mm"][4]
@@ -543,10 +542,10 @@ class App:
     def start_cloth(self):
         """Turn the step on screen into soft cloth and let it settle."""
         p = self.run.params
-        st = self.shown_state()
+        st, c = self.shown_state(), self.plan["cloth"]
         try:
             geo = LiveGeo(st, self.run.shape, p.board_t, float(st["th"][0]), p.res,
-                          *(self.plan["cloth"][k] for k in ("stretch", "soft", "live_kpa")))
+                          elasticity=c["elasticity"], soft=c["soft"], press=c["live_kpa"], crease=c["wrinkle"])
         except (RuntimeError, MemoryError) as ex:       # the graphics card is out of memory
             print(ex, file=sys.stderr)
             self.say("Not enough graphics memory for the live cloth. Choose a coarser precision.", True)
@@ -937,7 +936,7 @@ class App:
                   F.horizontal_scrollbar)
             panel("stepper", left + s, H - strip - bar, W - left - right - 2 * s, bar, self.ui_stepper, (12, 10),
                   F.no_scrollbar)
-            panel("views", left + 14 * s, top + 14 * s, min(620 * s, W - left - right - 28 * s), (112 if self.live else 40) * s, self.ui_views, (0, 0),
+            panel("views", left + 14 * s, top + 14 * s, min(620 * s, W - left - right - 28 * s), 40 * s, self.ui_views, (0, 0),
                   F.no_background | F.no_scrollbar)
         if not io.want_text_input:
             for chord, act in ((ig.Key.z, lambda: self.step_history(self.undo, self.redo)),
@@ -1286,43 +1285,36 @@ class App:
         self.text("Precision", INK, wrap=False)
         if json.dumps(c) != old:
             self.changed()
-        # only the live cloth uses this, so the plan is not folded again
-        v = self.number("clothsoft", c["soft"], "", 1.0, 2, w)
-        ig.same_line()
-        self.text("Fabric softness (live cloth)", INK, wrap=False)
-        self.text("Share of the thickness that a press can squeeze: 0 = solid like card, 0.3 = sheet, 0.6 = fleece. "
-                  "It does not change the finished size.", MUTED, size=14)
-        v = min(max(v, 0.0), 0.8)
-        if v != c["soft"]:
-            c["soft"] = v
-            if self.live:
-                self.start_cloth()
+        self.ui_live()
 
     def ui_live(self):
-        """Sliders of the live cloth, over the 3D view."""
+        """Fabric settings of the live cloth. The plan is not folded again for them."""
         ig, s, c = self.ig, self.s, self.plan["cloth"]
-        log = ig.SliderFlags_.logarithmic | ig.SliderFlags_.always_clamp
-        ig.align_text_to_frame_padding()
-        self.text("Press", INK, wrap=False)
-        ig.same_line(70 * s)
-        ig.set_next_item_width(200 * s)
-        ch, v = ig.slider_float("##live_kpa", c["live_kpa"], 0.0, 20.0, " ", log)
-        if ch:
-            c["live_kpa"] = v
-            self.live.sim.set_press(v)
-        ig.same_line()
-        self.text(f"{c['live_kpa']:.1f} kPa  (1 = light hand, 5 = firm)", INK, size=14, wrap=False)
-        ig.align_text_to_frame_padding()
-        self.text("Stretch", INK, wrap=False)
-        ig.same_line(70 * s)
-        ig.set_next_item_width(200 * s)
-        ch, v = ig.slider_float("##stretch", c["stretch"], 0.1, 20.0, " ", log)
-        if ch:
-            c["stretch"] = v
-        if ig.is_item_deactivated_after_edit():
-            self.start_cloth()
-        ig.same_line()
-        self.text(f"{c['stretch']:.1f}  (low = taut, high = rumpled)", INK, size=14, wrap=False)
+        ig.dummy((0, 4 * s))
+        self.text("Live cloth", INK, wrap=False)
+        self.text("For Turn into cloth. These do not change the finished size.", MUTED, size=14)
+        for key, name, hi, show, hint in (
+                ("elasticity", "Elasticity", 30.0, f"{c['elasticity']:.0f} %",
+                 "How far the cloth gives when pulled tight while folding. It then shrinks back. "
+                 "0 = none, 3 = woven sheet, 15 = jersey"),
+                ("live_kpa", "Packing pressure", 20.0, f"{c['live_kpa']:.1f} kPa",
+                 "Squeezes the layers; let go and they spring back. 1 = light hand, 5 = firm"),
+                ("soft", "Fabric softness", 0.8, f"{100 * c['soft']:.0f} %",
+                 "Part of the thickness that pressure can squeeze. 0 = card, 30 = sheet, 60 = fleece"),
+                ("wrinkle", "Wrinkle height", 8.0, f"{c['wrinkle']:.1f} mm", "0 = ironed smooth")):
+            self.text(f"{name}: {show}", INK, wrap=False)
+            ig.set_next_item_width(-1.0)
+            flags = ig.SliderFlags_.always_clamp
+            if key == "live_kpa":
+                flags |= ig.SliderFlags_.logarithmic
+            ch, v = ig.slider_float(f"##{key}", c[key], 0.0, hi, " ", flags)
+            if ch:
+                c[key] = v
+                if key == "live_kpa" and self.live:
+                    self.live.sim.set_press(v)
+            if ig.is_item_deactivated_after_edit() and key != "live_kpa" and self.live:
+                self.start_cloth()
+            self.text(hint, MUTED, size=14)
 
     # ---------------------------------------------------------------- right: result, top view, methods
     def ui_result(self):
@@ -1550,8 +1542,6 @@ class App:
             ig.same_line(0, 6 * s)
             if self.button("Again", tip="Loosen the cloth and let it settle once more"):
                 self.start_cloth()
-            if self.live:
-                self.ui_live()
         elif self.button("Turn into cloth", True, enabled=not self.busy() and bool(self.run.states),
                          tip="Make this fold soft cloth, loosen it and watch it settle"):
             self.start_cloth()

@@ -26,7 +26,9 @@ DRIFT = 0.7                 # mm: sideways unevenness of the layers
 YIELD = 0.25                # how hard a creased layer resists, in layers of weight on top of it
 ELASTIC = 0.45              # share of the neighbours' movement taken over per pass
 PASSES = 14
-STRETCH = (0.1, 20.0)       # range of the stretch factor
+WRINKLE = (0.0, 8.0)        # mm, range of the wrinkle height
+ELASTICITY = (0.0, 30.0)    # %, how far the cloth gives under the pull of folding
+RECOIL = 0.5                # s, in which stretched cloth shrinks back
 REF_KPA = 1.0               # the thickness typed in is the one a thickness gauge gives, at about 1 kPa
 LAYER_KPA = 0.0015          # weight of one layer of sheet, 150 g/m^2
 RECOVER = 0.7               # share of the squeezed-out thickness that comes back when the press is lifted
@@ -136,6 +138,12 @@ def k_gap(first: wp.array(dtype=wp.vec3), over: wp.array(dtype=float), press: fl
     if press >= peak:
         r = thin(press + own, soft)
     gap[q] = g[0] * (1.0 + (g[1] + g[2]) * (r - 1.0))
+
+
+@wp.kernel
+def k_shift(x: wp.array(dtype=wp.vec3), d: wp.array(dtype=wp.vec3), share: float):
+    t = wp.tid()
+    x[t] = x[t] + d[t] * share
 
 
 @wp.kernel
@@ -285,13 +293,14 @@ class ClothSim:
 
     def __init__(self, state: dict, shape, cloth_t: float, board_t: float, res: float, device=None, seed: int = 3,
                  crease: float = CREASE, drift: float = DRIFT, loose: float = LOOSE,
-                 stretch: float = 1.0, soft: float = 0.0, press: float = REF_KPA):
-        # A slack cloth holds more length than the packet needs, so it rumples: the height of a wave goes with the
-        # square root of the extra length. It also hangs deeper into a hollow. A taut one is smooth.
-        q = float(np.clip(stretch, *STRETCH))
-        crease *= np.sqrt(q)
-        pull = ELASTIC * PASSES / q ** 0.35
-        buried = BURIED if q <= 1.0 else BURIED ** (1.0 / q ** 0.35)
+                 elasticity: float = 0.0, soft: float = 0.0, press: float = REF_KPA):
+        # the higher the wrinkles, the deeper into the stack they show
+        buried = BURIED ** (1.0 / max(crease / CREASE, 1.0) ** 0.7)
+        # Elastic cloth: folded while pulled by the share e, then let go. Between two folds it is held by what it is
+        # wrapped around and stays stretched, so it is thinner. Past the last fold the end is free and shrinks back.
+        # It also gives way sooner under its own weight.
+        self.e = e = 0.01 * float(np.clip(elasticity, *ELASTICITY))
+        pull = ELASTIC * PASSES / np.sqrt(1.0 + e / 0.03)
         self.passes = int(np.clip(np.ceil(pull / ELASTIC), 2, 40))
         self.pull = pull / self.passes
         self.soft, self.press, self.peak, self.want = float(soft), REF_KPA, REF_KPA, float(np.clip(press, *PRESS))
@@ -311,15 +320,20 @@ class ClothSim:
         # columns: who lies on whom, and how close two neighbours may come (never less than in the exact fold)
         c = np.floor((X[:, :2] - X[:, :2].min(0)) / res + 1e-4).astype(np.int64)
         key = c[:, 0] * (c[:, 1].max() + 1) + c[:, 1]
+        back, held = self._recoil(state, P.reshape(nx, ny, 3), board_t)
         if state.get("pile") is not None:
-            pile = np.asarray(state["pile"])
+            pile = np.array(state["pile"])
+            cells = np.rint(back / res).astype(np.int64)    # ends that shrink back lie on other piles then
+            pile[:self.nc] += np.where(pile[:self.nc] >= 0, cells[:, 0] * int(state["pile_dim"]) + cells[:, 1], 0)
             key = np.where(pile >= 0, pile, pile.max() + 1 + np.arange(n))
         order = np.lexsort((X[:, 2], key))
         k, z = key[order], X[order, 2]
         first = np.r_[True, k[1:] != k[:-1]]
+        th[:self.nc] *= held
         half = 0.5 * th[order]
         gap = np.where(first, half, half + np.r_[0.0, half[:-1]])
-        gap = np.minimum(gap, np.maximum(np.where(first, z, z - np.r_[0.0, z[:-1]]), 0.0))
+        gap = np.minimum(gap, np.maximum(np.where(first, z, z - np.r_[0.0, z[:-1]]), 0.0)
+                         * np.where(order < self.nc, np.r_[held, np.ones(self.nb)][order], 1.0))
         start = np.r_[np.flatnonzero(first), n]
         hold = np.where(order < self.nc, 1.0, 0.0)          # the board is not pressed out of shape
 
@@ -341,6 +355,11 @@ class ClothSim:
         x[:, 2] = X[:, 2] * (1 + loose) + (rest[:, 2] - X[:, 2])
         x[self.nc:, :2] = X[self.nc:, :2]
 
+        self.back = None
+        if np.abs(back).max() > 0.0:
+            rest[:self.nc, :2] += back
+            self.back = np.c_[back, np.zeros(self.nc)]
+
         def vec(a):
             return wp.array(np.asarray(a, np.float32), dtype=wp.vec3, device=self.dev)
         self.x, self.rest, self.v = vec(x), vec(rest), wp.zeros(n, dtype=wp.vec3, device=self.dev)
@@ -354,6 +373,7 @@ class ClothSim:
             bf = None if bf is None else np.asarray(bf)[self.nc:].reshape(self.board_shape) == 1
             curl.append(_curl(B.reshape(*self.board_shape, 3), bf).reshape(-1, 3))
         self.curl = vec(np.concatenate(curl))
+        self.back = None if self.back is None else vec(self.back)
         self._ends = wp.zeros(7, dtype=float, device=self.dev)
         self.x0, self.tmp = wp.zeros_like(self.x), wp.zeros_like(self.x)
         self.order = wp.array(order.astype(np.int32), dtype=int, device=self.dev)
@@ -366,8 +386,24 @@ class ClothSim:
         self.over = wp.array(over[order].astype(np.float32), dtype=float, device=self.dev)
         self.hold = wp.array(hold.astype(np.float32), dtype=float, device=self.dev)
         self._panels(state, X)
-        self.until = 0.5            # s of cloth time it moves at least
+        self.until = 0.5 if self.back is None else RECOIL + 0.3            # s of cloth time it moves at least
         self.time, self.settled, self.speed = 0.0, False, float("nan")
+
+    def _recoil(self, state, P, board_t):
+        """Sideways way back of every point (mm) and the thickness that stays, both from the elasticity."""
+        back, held = np.zeros(P.shape[:2] + (2,)), np.ones(P.shape[:2])
+        if self.e > 0.0 and state.get("b_axis") is not None:
+            from bends import Bends
+            folds = Bends(state, self.shape, self.cloth_t, board_t, self.res).parts["cloth"][0]
+            for ax in (0, 1):
+                if not folds[ax]:                           # never folded this way, so never pulled this way
+                    continue
+                Q, B, H = np.moveaxis(P, ax, 0), np.moveaxis(back, ax, 0), np.moveaxis(held, ax, 0)
+                lo, hi = min(f["a"] for f in folds[ax]), max(f["b"] for f in folds[ax])
+                for rows, at in ((slice(0, lo), lo), (slice(hi + 1, None), hi)):
+                    B[rows, :, ax] = (np.median(Q[at, :, ax]) - Q[rows, :, ax]) * self.e / (1.0 + self.e)
+                H[lo:hi + 1] /= np.sqrt(1.0 + self.e)       # half of the thinning for each direction it is held in
+        return back.reshape(-1, 2), held.ravel()
 
     def _panels(self, state, X):
         """The board's flat parts: each one moves as a rigid plate."""
@@ -415,7 +451,7 @@ class ClothSim:
         keep = SINK / (SINK + GRAVITY * DT)
         n = self.nc + self.nb
         for _ in range(substeps):
-            if self.soft > 0.0 and (self.want != self.press or self.time == 0.0):
+            if self.want != self.press or self.time == 0.0:
                 # the press comes down or lifts over about half a second
                 move = max(0.03 * abs(self.want - self.press), 0.02)
                 self.press += float(np.clip(self.want - self.press, -move, move))
@@ -436,6 +472,8 @@ class ClothSim:
                                                          SINK * DT * min(4.0 * max(self.press - REF_KPA, 0.0), 40.0)],
                       device=self.dev)
             wp.launch(k_velocity, n, [self.x, self.x0, self.v, DT, 0.6, 400.0], device=self.dev)
+            if self.back is not None and self.time < RECOIL:
+                wp.launch(k_shift, self.nc, [self.x, self.back, DT / RECOIL], device=self.dev)
             self.time += DT
 
     def thickness(self) -> float:
@@ -443,7 +481,7 @@ class ClothSim:
         def thin_(p):
             return 1.0 - self.soft + self.soft * ((REF_KPA + 0.02) / (p + 0.02)) ** (1.0 / 3.0)
         a = thin_(self.peak)
-        return a + (RECOVER if self.press < self.peak else 1.0) * (thin_(self.press) - a)
+        return (a + (RECOVER if self.press < self.peak else 1.0) * (thin_(self.press) - a)) / (1.0 + self.e)
 
     def set_press(self, kpa: float):
         """Presses harder or lets go; the cloth starts moving again."""

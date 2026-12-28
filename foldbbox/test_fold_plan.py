@@ -212,6 +212,19 @@ def test_start_plan_is_clean_and_survives_other_sizes():
     near(r.states[-1]["board_pos"].min(0)[:2], (105, 55))       # first cell centre, 10 mm cells
 
 
+def test_thicker_board_never_gives_a_lower_packet():
+    """A thinner board uses less cloth in the bends. The spare strip must be eased in, not folded as a lump."""
+    high = []
+    for t in (0.4, 1.0, 2.0, 3.0, 4.0):
+        q = fp.start_plan()
+        q["board"]["t"] = t
+        r = fp.PlanRun(q, light=True).finish()
+        assert r.ok and max(fp.uneven(r)) == 0, (t, fp.uneven(r))
+        assert all(abs(e) <= fp.EASE_MM for e in r.packet.eased)
+        high.append(float(r.packet.grid.H.numpy().max()))
+    near(high, [42.0 + 2 * t for t in (0.4, 1.0, 2.0, 3.0, 4.0)], 0.05)
+
+
 def test_every_template_folds():
     for name, steps in fp.TEMPLATES.items():
         r = fp.PlanRun(dict(fp.default_plan(), steps=copy.deepcopy(steps))).finish()

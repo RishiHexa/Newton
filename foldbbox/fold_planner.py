@@ -1173,6 +1173,15 @@ class App:
             for what, v, g in fp.rounding_notes(self.plan):
                 self.text(f"Folded with {what} {self.fmt(g)} instead of {self.fmt(v)}. "
                           "A finer precision avoids this.", MUTED, size=14)
+            if r.packet.eased:
+                self.text(f"Up to {self.fmt(max(map(abs, r.packet.eased)))} of cloth is eased into or out of a fold, "
+                          "so the last flap ends at the edge.", MUTED, size=14)
+            if r.packet.free is None and r.packet.press and r.packet.has_board:
+                if getattr(r, "slope", None) is None:
+                    r.slope = max(fp.uneven(r))
+                if r.slope > 0:
+                    self.text(f"Layers end up to {self.fmt(r.slope)} short of an edge, so it is not level. "
+                              "Try Make a clean fold.", MUTED, size=14)
             if r.packet.free is not None and self.plan["cloth"]["press_flat"]:
                 self.text("Air gaps are not pressed out in plans with angled folds, so the height can read high.",
                           MUTED, size=14)

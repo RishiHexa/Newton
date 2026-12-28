@@ -40,7 +40,7 @@ import warp as wp
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fold_bbox import Params  # noqa: E402
 from fold_line import LineFold, k_line_hinge, line_frame, sample  # noqa: E402
-from fold_warp import WarpFold  # noqa: E402
+from fold_warp import _FIELDS_F, _FIELDS_I, WarpFold  # noqa: E402
 
 SIDES = {"left": (0, False), "right": (0, True), "front": (1, False), "back": (1, True)}   # axis, far side?
 OPPOSITE = {"left": "right", "right": "left", "front": "back", "back": "front"}
@@ -349,6 +349,7 @@ class Packet:
         self.grid = WarpFold(p, device)
         self.free: LineFold | None = None
         self.press = press
+        self.eased: list[float] = []      # cloth eased into each fold of the wraps, mm (minus = pulled tighter)
         self._ext = None
 
     @property
@@ -443,7 +444,7 @@ class Packet:
             raise PlanError("This fold runs across the board, and the board is set as rigid. "
                             "Move the fold, or allow the board to fold.")
 
-    def fold_axis(self, axis: int, pos: float, far: bool, flush: bool = False):
+    def fold_axis(self, axis: int, pos: float, far: bool, flush: bool = False, ease: int = 0):
         """Fold the far (or near) part over the line axis = pos. flush: shift the line by half the cloth used
         in the bend so both halves end level, the way a person squares a packet."""
         lo, hi = self.ext(axis)
@@ -466,7 +467,16 @@ class Packet:
                 s = int(round(self.p.bend_factor * math.pi * g._hinge(axis, k) / 2.0 / h))
                 k += -(s // 2) if far else (s // 2)
             n0 = len(g.folds)
-            g.fold(axis, k, ">" if far else "<", align=flush and moves)
+            bf = g.p.bend_factor
+            if ease:                       # ease: grid cells of extra cloth taken up by this bend
+                g._heights()
+                unit = math.pi * g._hinge(axis, k) / 2.0 / h
+                s = int(round(bf * unit))
+                g.p.bend_factor = max(s + ease, min(s, 1)) / max(unit, 1e-9)
+            try:
+                g.fold(axis, k, ">" if far else "<", align=flush and moves)
+            finally:
+                g.p.bend_factor = bf
             if len(g.folds) == n0:
                 raise PlanError("There is no cloth past this fold line, so nothing moves.")
             for e, n in zip(g.cell_extents(), g.shape):
@@ -532,7 +542,7 @@ def corner_line(pk: Packet) -> dict:
 
 
 def step_folds(pk: Packet, s: dict):
-    """Carry out one step. Yields a record after every single fold."""
+    """Carry out one step. Yields a record after every single fold, or None while working one out."""
     kind = s["kind"]
     if kind in ("edge", "roll", "wrap") and not pk.has_board:
         raise PlanError("This fold uses the board's edges. Move it after 'Place the board'.")
@@ -542,7 +552,9 @@ def step_folds(pk: Packet, s: dict):
         yield pk.fold_line(s)
         return
     if kind == "wrap":
-        yield from _wrap(pk, "xy".index(s["axis"]), s["method"])
+        axis = "xy".index(s["axis"])
+        ease = yield from _find_ease(pk, axis, s["method"])
+        yield from _wrap(pk, axis, s["method"], ease)
         return
     axis, far = SIDES[s["side"]]
     for _ in range(int(s.get("times", 1))):
@@ -572,25 +584,103 @@ def step_folds(pk: Packet, s: dict):
             yield pk.fold_axis(axis, pos, not far)
 
 
-def _wrap(pk: Packet, axis: int, method: str):
-    """Same rules as fold_to_board / roll_to_board in fold_bbox.py."""
+EASE_MM = 4.0        # most cloth eased into, or pulled out of, one fold of a wrap
+
+
+def _strips(g: WarpFold, axis: int, count: int = 14) -> WarpFold:
+    """A copy of the packet with only a few strips of cloth along the axis, to try folds out quickly. Keeps the
+    edges, the board's edges and the highest strip, which decides how much cloth a bend takes."""
+    g._heights()
+    H = g.H.numpy().reshape(g.gx, g.gy).max(axis)
+    off = g.oy if axis == 0 else g.ox
+    lo, hi = g.cell_extents()[1 - axis]
+    pick = set(np.linspace(lo, hi - 1, count).round().astype(int)) | {int(H.argmax()) - off}
+    if g.has_board:
+        b = g.board_rect()[2 * (1 - axis):][:2]
+        pick |= set(np.linspace(b[0], b[1] - 1, 4).round().astype(int))
+    A = {k: getattr(g, k).numpy() for k in _FIELDS_I + _FIELDS_F}
+    sel = np.isin(A["iy" if axis == 0 else "ix"], list(pick))
+    c = copy.copy(g)
+    c.nc, c.nb = int(sel[:g.nc].sum()), int(sel[g.nc:].sum())
+    c.n = c.nc + c.nb
+    c._upload({k: v[sel] for k, v in A.items()})
+    c.H, c.C, c.folds = wp.zeros_like(g.H), wp.zeros_like(g.C), list(g.folds)
+    return c
+
+
+def _find_ease(pk: Packet, axis: int, method: str):
+    """When a wrap would leave a narrow strip over, or a last flap just short of the edge, a person shares those
+    millimetres out over the folds. Find the least easing that does it, by trying the wrap out. () = none.
+    A generator: yields None after each try, so an app stays responsive."""
+    if pk.free is not None or not pk.press or pk.p.bend_factor <= 0:
+        return ()
+    whole, g = pk.grid, _strips(pk.grid, axis)
+    keep = {k: wp.clone(getattr(g, k)) for k in _FIELDS_I + _FIELDS_F}
+    folds, eased = list(g.folds), list(pk.eased)
+
+    def attempt(ease, full=False):
+        """(mm of part-layers, number of folds), or None if the wrap fails. Pressing is slow, so it is done
+        once at the end; full = after every fold, as in the real run."""
+        try:
+            pk.press, pk.grid = full, g
+            n = sum(1 for _ in _wrap(pk, axis, method, ease))
+            if not full:
+                press_flat(g)
+            return _uneven(g)[axis], n
+        except PlanError:
+            return None
+        finally:
+            pk.press, pk.grid = True, whole
+            for k, v in keep.items():
+                wp.copy(getattr(g, k), v)
+            g.folds, pk.eased = list(folds), list(eased)
+    base = attempt((), True)
+    if base is None or base[1] > 16:
+        return ()
+    n, cap = base[1], max(1, int(EASE_MM / pk.p.res))
+    best = base, ()
+    for total in sorted((t for t in range(-n * cap, n * cap + 1) if t), key=lambda t: (abs(t), -t)):
+        q, r = divmod(abs(total), n)
+        ease = tuple((q + (j < r)) * (1 if total > 0 else -1) for j in range(n))
+        got = attempt(ease)
+        yield None
+        if got is not None and got < best[0] and got[0] == 0:
+            got = attempt(ease, True)
+            if got is None or got >= best[0]:
+                continue
+            best = got, ease
+            if got[0] == 0 and got[1] < n:
+                break
+    # only worth it when it gives full layers; a large leftover is a real part-layer
+    return best[1] if best[0][0] == 0 else ()
+
+
+def _wrap(pk: Packet, axis: int, method: str, ease=()):
+    """Same rules as fold_to_board / roll_to_board in fold_bbox.py. ease: extra grid cells for each bend."""
     eps, n = pk.tol, 0
+
+    def fold(pos, far):
+        e = ease[n] if n < len(ease) else 0
+        rec = pk.fold_axis(axis, pos, far, ease=e)
+        if e:
+            pk.eased.append(e * pk.p.res)
+        return rec
     if method == "roll":
         (lo, hi), (b0, b1) = pk.ext(axis), pk.board(axis)
         up = hi - b1 >= b0 - lo - eps
         if up and lo < b0 - eps:
-            yield pk.fold_axis(axis, b0, False)
+            yield fold(b0, False)
             n += 1
         elif not up and hi > b1 + eps:
-            yield pk.fold_axis(axis, b1, True)
+            yield fold(b1, True)
             n += 1
         while n < MAX_FOLDS:
             (lo, hi), (b0, b1) = pk.ext(axis), pk.board(axis)
             L = b1 - b0
             if up and hi > b1 + eps:
-                yield pk.fold_axis(axis, b1, not hi - b1 >= L - eps)
+                yield fold(b1, not hi - b1 >= L - eps)
             elif not up and lo < b0 - eps:
-                yield pk.fold_axis(axis, b0, b0 - lo >= L - eps)
+                yield fold(b0, b0 - lo >= L - eps)
             else:
                 break
             n += 1
@@ -598,9 +688,9 @@ def _wrap(pk: Packet, axis: int, method: str):
     while n < MAX_FOLDS:
         lo, hi = pk.ext(axis)
         if hi > b1 + eps:
-            yield pk.fold_axis(axis, b1, True)
+            yield fold(b1, True)
         elif lo < b0 - eps:
-            yield pk.fold_axis(axis, b0, False)
+            yield fold(b0, False)
         else:
             break
         n += 1
@@ -686,7 +776,8 @@ class PlanRun:
                 yield
                 continue
             for rec in step_folds(pk, s):
-                self._push(rec)
+                if rec is not None:
+                    self._push(rec)
                 yield
         if p.model != "cad" and not self.light and pk.free is None and self.states[-1]["rec"] is not None:
             rec = self.states.pop()["rec"]
@@ -701,6 +792,7 @@ class PlanRun:
         return {"bbox_mm": r(end["bbox"]) if self.ok else None, "complete": self.ok,
                 "error": None if self.error is None else {"step": self.error[0] + 1, "message": self.error[1]},
                 "folds": sum(s["rec"] is not None for s in self.states), "stages": rows,
+                "eased_mm": list(self.packet.eased) if self.packet else [],
                 "overlaps": end.get("collision"), "precision_mm": self.params.res if self.params else None,
                 "model": self.plan["cloth"]["model"]}
 
@@ -708,7 +800,10 @@ class PlanRun:
 def uneven(run: PlanRun) -> tuple[float, float]:
     """How far part-layers reach into a finished packet, along x and y (mm). 0 = full layers everywhere.
     Compares stack height with the usual height; one grid cell at each rounded edge is normal."""
-    g = run.packet.grid
+    return _uneven(run.packet.grid)
+
+
+def _uneven(g: WarpFold) -> tuple[float, float]:
     g._heights()
     H = g.H.numpy().reshape(g.gx, g.gy)
     H = H[(H > 0).any(1)][:, (H > 0).any(0)]

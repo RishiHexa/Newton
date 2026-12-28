@@ -1307,7 +1307,7 @@ class App:
         running = self.job is not None
         if not self.job_rows and not running:
             self.text("Fold the same plan three ways: exact, cloth-like and with Newton cloth physics. "
-                      "Takes one to two minutes. Changing the plan cancels it.", MUTED, size=14)
+                      "Takes two to four minutes. Changing the plan cancels it.", MUTED, size=14)
         for m, name in fp.MODEL_NAMES.items():
             row = self.job_rows.get(m)
             if row is None:

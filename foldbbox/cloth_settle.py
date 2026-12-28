@@ -126,7 +126,8 @@ def _bilerp(D: np.ndarray, ci: np.ndarray, cj: np.ndarray, nx: int, ny: int) -> 
 
 def settle_state(state: dict, shape, board_shape, p, *, press_kpa: float = 3.0, steps: int | None = None,
                  stride: int = 2, device: str | None = None, verbose: bool = False,
-                 contact_frac: float = 1.0, max_seconds: float = 50.0) -> dict:
+                 contact_frac: float = 1.0, max_seconds: float = 50.0,
+                 excl_frac: float = EXCL_FRAC, steady_mm: float | None = None) -> dict:
     """Returns a NEW state dict: same keys as input ("pos", "board_pos", "board_shape", "bbox_extents_mm",
     "label" copied) with settled positions, bbox_extents_mm recomputed from the settled 3D geometry
     (cloth vertices +- cloth_t/2, board +- board_t/2; x/y from min/max, h = max top, bottom = table 0),
@@ -139,6 +140,9 @@ def settle_state(state: dict, shape, board_shape, p, *, press_kpa: float = 3.0, 
     contact_frac: self-contact interaction distance between layer mid-surfaces as a fraction of cloth_t.
     Layers are stacked cloth_t apart, so 1.0 keeps the calibrated (pressed) layer thickness; smaller values
     let the stack compact to ~contact_frac of its height (0.4 would collapse it to ~40 %).
+    excl_frac: pairs that start closer than excl_frac * contact distance never push on each other. They come from
+    cutting bends with a coarse mesh; left in, they push the packet apart for ever and it does not come to rest.
+    steady_mm: also stop, as settled, once the top moves less than this over 40 steps under the full press.
     max_seconds: wall-clock cap for the whole call (the loop stops early when 99 % of vertices are still).
     """
     import newton
@@ -235,8 +239,8 @@ def settle_state(state: dict, shape, board_shape, p, *, press_kpa: float = 3.0, 
     # vertex-triangle / edge-edge pair closer than the contact distance at the start is excluded.
     det = make_solver(buf=(64, 128)).trimesh_collision_detector
     det.refit(s0.particle_q)
-    det.vertex_triangle_collision_detection(EXCL_FRAC * margin)
-    det.edge_edge_collision_detection(EXCL_FRAC * margin)
+    det.vertex_triangle_collision_detection(excl_frac * margin)
+    det.edge_edge_collision_detection(excl_frac * margin)
 
     def pairs(buf):
         a = buf.numpy().reshape(-1, 2)
@@ -270,6 +274,7 @@ def settle_state(state: dict, shape, board_shape, p, *, press_kpa: float = 3.0, 
     ramp = max(1, int(PRESS_RAMP * n_steps))
     f_dev = wp.zeros(model.particle_count, dtype=wp.vec3, device=dev)
     done, vmax, v99, note = 0, float("nan"), float("nan"), ""
+    tops: list[float] = []
     t_sim = time.perf_counter()
     if verbose:
         print(f"  solver ready: {t_sim - t0:.1f}s")
@@ -298,6 +303,11 @@ def settle_state(state: dict, shape, board_shape, p, *, press_kpa: float = 3.0, 
             if k > ramp and v99 < SETTLE_V99:
                 note = f"settled (p99 speed {v99 * 1e3:.2f} mm/s)"
                 break
+            if steady_mm is not None and done >= ramp:
+                tops.append(float(s0.particle_q.numpy()[:nc, 2].max()) / s)
+                if len(tops) >= 3 and max(tops[-3:]) - min(tops[-3:]) < steady_mm:
+                    note = f"settled (top steady within {steady_mm:g} mm)"
+                    break
     wp.synchronize_device(dev)
     Q = s0.particle_q.numpy()[:nc].astype(np.float64)
     if not np.isfinite(Q).all():
@@ -315,6 +325,7 @@ def settle_state(state: dict, shape, board_shape, p, *, press_kpa: float = 3.0, 
     out["board_shape"] = state.get("board_shape", board_shape)
     out["bbox_extents_mm"] = _extents(P_out, B_in, ct, bt)
     info["h_p999_mm"] = round(float(np.percentile(P_out[:, 2], 99.9) + ct / 2), 3)
+    info["settled"] = note.startswith("settled")
     info["excluded_pairs"] = {"vertex_tri": n_vt, "edge_edge": n_ee}
     info.update(steps=done, seconds=round(time.perf_counter() - t0, 2), max_disp_mm=round(max_disp, 3),
                 notes=(f"{note or 'step cap reached'}; coarse grid {cnx}x{cny} ({nc} verts), "

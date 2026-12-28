@@ -225,6 +225,18 @@ def test_thicker_board_never_gives_a_lower_packet():
     near(high, [42.0 + 2 * t for t in (0.4, 1.0, 2.0, 3.0, 4.0)], 0.05)
 
 
+def test_newton_comes_to_rest_near_the_exact_height():
+    """Layers that start too close on the coarse physics mesh used to push the packet up for ever."""
+    q = fp.start_plan()
+    q["sheet"].update(w=1140.0, l=850.0)
+    q["cloth"]["res"] = 5.0
+    with tempfile.TemporaryDirectory() as d:
+        rows = fp.compare(q, d, models=("cad", "settle"))["rows"]
+    print("   ", rows)
+    assert rows["settle"]["note"] == "", rows      # empty = it came to rest
+    assert abs(rows["settle"]["bbox"][2] - rows["cad"]["bbox"][2]) < 0.6, rows
+
+
 def test_every_template_folds():
     for name, steps in fp.TEMPLATES.items():
         r = fp.PlanRun(dict(fp.default_plan(), steps=copy.deepcopy(steps))).finish()

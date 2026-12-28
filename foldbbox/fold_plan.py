@@ -946,6 +946,20 @@ def describe(s: dict, fmt=mm_text) -> str:
 MODEL_NAMES = {"cad": "Exact fold", "cloth": "Cloth-like", "settle": "Newton cloth physics"}
 
 
+SETTLE_POINTS = 25_000      # cloth points in the physics run: few enough to come to rest in about a minute
+SETTLE_SECONDS = 150.0
+
+
+def settle_start(pk: Packet) -> dict:
+    """The folded packet the physics starts from. Bends must not cross, or the layers push each other apart."""
+    if pk.free is not None:
+        return pk.state()
+    pk.grid.max_fix_iter = 0
+    st = pk.grid.state()
+    st["pos"] = join_bends(pk.grid, st["pos"]).astype(np.float32)
+    return st
+
+
 def compare(plan: dict, out_dir: str, models=("cad", "cloth", "settle"), log=lambda *_: None) -> dict:
     """Run the plan through each model. results.json is rewritten after every model, so another process can
     follow the progress; the final geometry of each goes to <model>.npz."""
@@ -967,17 +981,23 @@ def compare(plan: dict, out_dir: str, models=("cad", "cloth", "settle"), log=lam
         try:
             q = copy.deepcopy(plan)
             q["cloth"]["model"] = "cad" if m == "cad" else "cloth"
-            run = PlanRun(q).finish()
+            run = PlanRun(q, light=m == "settle").finish()
             if run.error:
                 raise PlanError(run.error[1])
             end, note = run.states[-1], ""
             if m == "settle":
+                end = settle_start(run.packet)
                 if end.get("board_pos") is None:
                     raise PlanError("The physics check needs the board in the packet.")
                 from cloth_settle import settle_state
-                end = settle_state(end, run.shape, end["board_shape"], run.params, press_kpa=run.params.press_kpa)
-                h999 = end["settle_info"].get("h_p999_mm")
-                note = "" if h999 is None else f"height without single raised points {h999:.1f} mm"
+                nx, ny = run.shape
+                end = settle_state(end, run.shape, end["board_shape"], run.params, press_kpa=run.params.press_kpa,
+                                   stride=max(2, math.ceil(math.sqrt(nx * ny / SETTLE_POINTS) - 0.25)),
+                                   excl_frac=0.9, steady_mm=0.1, max_seconds=SETTLE_SECONDS)
+                info = end["settle_info"]
+                if "unchanged" in info["notes"]:
+                    raise PlanError("The physics run was not stable for this plan, so it has no result.")
+                note = "" if info.get("settled") else "the cloth had not come to rest, so this size is approximate"
             x0, x1, y0, y1, h = end["bbox_extents_mm"]
             res["rows"][m] = {"bbox": [x1 - x0, y1 - y0, h], "note": note}
             np.savez(os.path.join(out_dir, f"{m}.npz"), pos=end["pos"], shape=run.shape,

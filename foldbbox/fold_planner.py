@@ -153,7 +153,8 @@ class App:
         self.job_rows, self.shown = {}, None    # results per model; shown = (model name, Geo, bbox)
         self.geo_key, self.geo, self.redraw = None, None, True
         self.frame_view, self.framed = "iso", None
-        self.run = self.pending = None
+        self.run = self.pending = self.clean = None
+        self.clean_note = ("", False)      # result of "Make a clean fold", failed?
         self.plan = plan
         self.last = self.saved = json.dumps(plan)
         self.due = time.time() + 0.3    # time of the next recompute (0 = nothing to do); first paint the window
@@ -194,6 +195,7 @@ class App:
         self.due, self.pending = time.time() + 0.15, None
         self.stop_job()
         self.job_rows, self.shown = {}, None
+        self.clean, self.clean_note = None, ("", False)
 
     def step_history(self, src: list, dst: list):
         if src:
@@ -221,6 +223,17 @@ class App:
             if self.pending.done:
                 self.run, self.pending = self.pending, None
                 self._absorb()
+        if self.clean is not None:
+            t0 = time.time()
+            while time.time() - t0 < 0.03 and self.clean.advance():
+                pass
+            if self.clean.done:
+                c, self.clean = self.clean, None
+                if c.plan is not None:
+                    self.plan, self.sel, self.vi = c.plan, None, None
+                    self.edit.clear()
+                    self.changed()
+                self.clean_note = (c.message, c.plan is None)
         self._poll_job()
         if self.dialog and self.dialog[1].ready():
             kind, dlg = self.dialog
@@ -1089,6 +1102,16 @@ class App:
             if self.button("Copy size", w=88 * s):
                 ig.set_clipboard_text(self.size(r.bbox))
                 self.say("Size copied")
+            if self.clean is not None:
+                self.text(f"Looking for a board size that suits the cloth, {self.clean.tried} tried", MUTED, size=14)
+                if self.button("Stop"):
+                    self.clean = None
+            elif self.button("Make a clean fold", enabled=not self.busy(),
+                             tip="Find the nearest board size that leaves no part-layers, so the packet is flat"):
+                self.clean_note = ("", False)
+                self.clean = fp.CleanFold(self.plan, self.fmt)
+            if self.clean_note[0]:
+                self.text(self.clean_note[0], RED if self.clean_note[1] else INK, size=14)
             for what, v, g in fp.rounding_notes(self.plan):
                 self.text(f"Folded with {what} {self.fmt(g)} instead of {self.fmt(v)}. "
                           "A finer precision avoids this.", MUTED, size=14)

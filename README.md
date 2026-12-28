@@ -18,6 +18,9 @@ The first start on a computer compiles the fold engine, which can take up to a m
 To walk through the folding, press *From start* under the 3D view, then *Next* (or the arrow keys). Every single fold
 is described, and the part that moves next is shaded magenta on the packet. The cards below jump to any fold.
 
+**Make a clean fold** finds the nearest board size (within 20%) that leaves no part-layers, so the packet is flat. It
+changes the board size and moves the board to the front left corner of the cloth. Undo brings the old board back.
+
 | Fold | What it does |
 |---|---|
 | Fold in half | One side over the other. The two ends finish level. |

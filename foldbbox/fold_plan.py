@@ -536,7 +536,8 @@ class PlanRun:
                "step" (index in plan["steps"], -1 = flat sheet), "bbox" (x, y, h) and "rec" (the fold line)
     error      None, or (step index, message). Earlier states stay valid."""
 
-    def __init__(self, plan: dict, device=None, fmt=mm_text):
+    def __init__(self, plan: dict, device=None, fmt=mm_text, light: bool = False):
+        self.light = light                      # sizes only: no 3D states (several times faster)
         self.plan, self.fmt = copy.deepcopy(plan), fmt
         self.states: list[dict] = []
         self.error: tuple[int, str] | None = None
@@ -571,6 +572,9 @@ class PlanRun:
     def _push(self, rec, final: bool = False):
         # cloth-like: the collision fix takes seconds, so only the finished packet gets it (stages: check only)
         self.packet.grid.max_fix_iter = 60 if final else 0
+        if self.light:
+            self.states.append({"step": self._step, "rec": rec})
+            return
         st = self.packet.state()
         x0, x1, y0, y1, h = st["bbox_extents_mm"]
         st.update(step=self._step, rec=rec, bbox=(x1 - x0, y1 - y0, h))
@@ -597,7 +601,7 @@ class PlanRun:
             for rec in step_folds(pk, s):
                 self._push(rec)
                 yield
-        if p.model != "cad" and pk.free is None and self.states[-1]["rec"] is not None:
+        if p.model != "cad" and not self.light and pk.free is None and self.states[-1]["rec"] is not None:
             rec = self.states.pop()["rec"]
             self._push(rec, final=True)
 
@@ -612,6 +616,101 @@ class PlanRun:
                 "folds": sum(s["rec"] is not None for s in self.states), "stages": rows,
                 "overlaps": end.get("collision"), "precision_mm": self.params.res if self.params else None,
                 "model": self.plan["cloth"]["model"]}
+
+
+def uneven(run: PlanRun) -> tuple[float, float]:
+    """How far part-layers reach into a finished packet, along x and y (mm). 0 = full layers everywhere.
+    Compares stack height with the usual height; one grid cell at each rounded edge is normal."""
+    g = run.packet.grid
+    g._heights()
+    H = g.H.numpy().reshape(g.gx, g.gy)
+    H = H[(H > 0).any(1)][:, (H > 0).any(0)]
+    tol = 1.4 * g.th_cloth
+    return tuple(float((np.abs(np.median(H, a) - np.median(H)) > tol).sum() * g.p.res) for a in (1, 0))
+
+
+class CleanFold:
+    """Search for the board size nearest to the plan's that leaves no part-layers in the packet. A layer ends
+    part-way whenever the cloth is not a whole number of board lengths, so the board has to suit the cloth.
+    The board starts at the front left corner of the cloth, which puts all leftover cloth in one place.
+    Call advance() until done; then `plan` is the new plan, or None with `message` saying why."""
+
+    def __init__(self, plan: dict, fmt=mm_text, reach: float = 0.2):
+        self.old, self.fmt, self.reach = copy.deepcopy(plan), fmt, reach
+        self.plan, self.message, self.done, self.tried = None, "", False, 0
+        self._it = self._go()
+
+    def advance(self) -> bool:
+        if not self.done:
+            try:
+                next(self._it)
+            except StopIteration:
+                self.done = True
+            except PlanError as ex:
+                self.message, self.done = str(ex), True
+        return not self.done
+
+    def finish(self) -> "CleanFold":
+        while self.advance():
+            pass
+        return self
+
+    def _try(self, size):
+        """(uneven x, uneven y) for a board of this size (along x, along y) in the corner, or None."""
+        q = copy.deepcopy(self.old)
+        b = q["board"]
+        b["w"], b["l"] = size[::-1] if b["turned"] else size
+        b["dx"], b["dy"] = (-(self.cloth[k] - round(size[k] / self.res) * self.res) / 2 for k in (0, 1))
+        self.tried += 1
+        r = PlanRun(q, light=True).finish()
+        return (q, uneven(r), float(r.packet.grid.H.numpy().max())) if r.ok else None
+
+    def _go(self):
+        steps = self.old["steps"]
+        if any(s["kind"] == "line" for s in steps):
+            raise PlanError("Clean fold does not work with angled folds yet.")
+        at = next((i for i, s in enumerate(steps) if s["kind"] == "board"), None)
+        if at is None:
+            raise PlanError("Place the board first.")
+        first = PlanRun(dict(self.old, steps=steps[:at]), light=True).finish()
+        if not first.ok:
+            raise PlanError(first.error[1])
+        self.res = r = plan_res(self.old)
+        self.cloth = [first.packet.ext(k)[1] - first.packet.ext(k)[0] for k in (0, 1)]
+        yield
+        now = PlanRun(self.old, light=True).finish()
+        if not now.ok:
+            raise PlanError(now.error[1])
+        uneven(now)
+        high = float(now.packet.grid.H.numpy().max()) + 1.4 * now.packet.grid.th_cloth     # not thicker than now
+        size = [round(v / r) * r for v in board_size(self.old)]
+        good = 2 * r + 1e-6
+        best = None
+        for axis in (0, 1):
+            start, best = size[axis], None
+            n = int(self.reach * start / r)
+            for d in sorted(range(-n, n + 1), key=abs):      # nearest size first
+                size[axis] = start + d * r
+                got = self._try(size) if r < size[axis] <= self.cloth[axis] else None
+                yield
+                if got is None:
+                    continue
+                left = got[1][axis]
+                rank = (got[2] > high, max(0.0, left - r) if left > r + 1e-6 else 0.0)
+                if best is None or rank < best[0]:
+                    best = rank, size[axis]
+                    if rank == (False, 0.0):
+                        break
+            if best is None:
+                raise PlanError("This plan does not fold with any board of a similar size.")
+            size[axis] = best[1]
+        q, left, _ = self._try(size)
+        if max(left) > good:
+            raise PlanError(f"No board within {self.reach:.0%} of this size gives full layers everywhere. "
+                            f"The best is {self.fmt(size[0])} x {self.fmt(size[1])}.")
+        self.plan = q
+        self.message = (f"Board {self.fmt(q['board']['w'])} x {self.fmt(q['board']['l'])} at the front left corner "
+                        f"(was {self.fmt(self.old['board']['w'])} x {self.fmt(self.old['board']['l'])}).")
 
 
 def describe(s: dict, fmt=mm_text) -> str:

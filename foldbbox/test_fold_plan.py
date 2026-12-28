@@ -183,6 +183,19 @@ def test_files_round_trip_and_bad_files_are_refused():
     assert fp.normalise(old) == fp.normalise(fp.default_plan())
 
 
+def test_clean_fold_leaves_no_part_layers():
+    for name in ("reference-video", "single-sheet-no-prefold"):
+        pl = fp.load_plan(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plans", name + ".json"))
+        before = fp.PlanRun(pl).finish()
+        c = fp.CleanFold(pl).finish()
+        assert c.plan, c.message
+        r = fp.PlanRun(c.plan).finish()
+        print("   ", name, fp.uneven(before), "->", fp.uneven(r), c.message, [round(v, 1) for v in r.bbox], c.tried)
+        assert r.ok and max(fp.uneven(r)) <= 2 * r.params.res < max(fp.uneven(before))
+    c = fp.CleanFold(plan(["board", "line"])).finish()
+    assert c.plan is None and "angled" in c.message
+
+
 def test_every_template_folds():
     for name, steps in fp.TEMPLATES.items():
         r = fp.PlanRun(dict(fp.default_plan(), steps=copy.deepcopy(steps))).finish()

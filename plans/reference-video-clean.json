@@ -1,12 +1,12 @@
 {
   "name": "Reference video, clean fold",
   "sheet": {
-    "w": 2280.0,
+    "w": 2286.0,
     "l": 2540.0,
     "t": 0.35
   },
   "board": {
-    "w": 225.0,
+    "w": 224.0,
     "l": 400.0,
     "t": 2.0,
     "dx": 0.0,
@@ -22,13 +22,14 @@
     "bend": 1.0,
     "press_kpa": 3.0,
     "loft_free": 2.0,
-    "res": 0.0,
+    "res": 4.0,
     "press_flat": true
   },
   "steps": [
     {
       "kind": "half",
-      "side": "right"
+      "side": "right",
+      "times": 1
     },
     {
       "kind": "board"
@@ -45,7 +46,8 @@
     },
     {
       "kind": "half",
-      "side": "back"
+      "side": "back",
+      "times": 1
     }
   ],
   "format": "fold-plan",

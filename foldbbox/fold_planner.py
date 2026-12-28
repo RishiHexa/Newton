@@ -43,7 +43,7 @@ BLUE, ORANGE, MAGENTA, RED = "#1A73F2", "#C24E00", "#C4108F", "#B3261E"
 SCENE = "#CBD4DB"
 CLOTH_RGB, BOARD_RGB, BOX_RGB, TABLE_RGB = (0.86, 0.88, 0.92), (0.10, 0.45, 0.95), (1.0, 0.42, 0.05), (0.50, 0.55, 0.60)
 
-SHEETS = [("Single, 60 x 90 in", 1520, 2280), ("Double, 90 x 100 in", 2280, 2540), ("Queen, 90 x 105 in", 2290, 2670),
+SHEETS = [("Single, 60 x 90 in", 1520, 2280), ("Double, 90 x 100 in", 2286, 2540), ("Queen, 90 x 105 in", 2290, 2670),
           ("King, 108 x 108 in", 2740, 2740)]
 ADD = [("half", "Fold in half", "The whole packet, one side over the other"),
        ("flap", "Fold a flap", "A set depth from one side, or a share of the size"),

@@ -74,7 +74,9 @@ def start_plan() -> dict:
     """What the app opens with: the reference video fold, with a board that suits the cloth (no part-layers)."""
     d = default_plan()
     d["name"] = "Reference video, clean fold"
-    d["board"].update(l=400.0, left=0.0, front=0.0)
+    d["sheet"]["w"] = 2286.0          # 90 in exactly
+    d["board"].update(w=224.0, l=400.0, left=0.0, front=0.0)
+    d["cloth"]["res"] = 4.0           # on this grid the last flap ends exactly at the packet's edge
     return d
 
 
@@ -262,6 +264,36 @@ def _keep_edges(g, A, col, f, c, z, t, new, start, first):
             break
         new = nxt
     return new
+
+
+def join_bends(g: WarpFold, pos: np.ndarray) -> np.ndarray:
+    """Points of the cloth with every bend running from one of the layers it joins to the other. The engine sets
+    a bend's height when the fold is made, with the flap still at table level, so bends drawn from it can cross.
+    Only heights inside bends change: how far they stick out, and the packet's size, stay the same."""
+    nx, ny = map(int, g.shape)
+    w, ax, th = (getattr(g, k).numpy()[:nx * ny].reshape(nx, ny) for k in ("w", "b_axis", "b_theta"))
+    pos = np.array(pos)
+    Z = pos[:, 2].reshape(nx, ny).copy()
+    for _ in range(2):                                    # where two folds cross, one bend ends on another
+        for axis in (0, 1):
+            z, t = (Z.T, th.T) if axis == 0 else (Z, th)  # rows run across the fold; z is a view
+            bend = (w == 0) & (ax == axis)
+            bend = bend.T if axis == 0 else bend
+            n = bend.shape[1]
+            if n < 3 or not bend.any():
+                continue
+            k = np.arange(n)
+            lo = np.maximum.accumulate(np.where(bend, -1, k), axis=1)
+            hi = np.minimum.accumulate(np.where(bend, n, k)[:, ::-1], axis=1)[:, ::-1]
+            r, c = np.nonzero(bend & (lo >= 0) & (hi < n))
+            a, b = lo[r, c], hi[r, c]
+            t0, t1, m = t[r, a + 1], t[r, b - 1], b - a - 1
+            one = np.abs(t1 - t0) * m >= (m - 1) * 0.99 - 1e-6      # one fold, not several back to back
+            r, c, a, b, up = r[one], c[one], a[one], b[one], (t0 <= t1)[one]
+            z0, z1 = np.where(up, z[r, a], z[r, b]), np.where(up, z[r, b], z[r, a])
+            z[r, c] = 0.5 * (z0 + z1) - 0.5 * np.cos(np.pi * t[r, c]) * (z1 - z0)
+    pos[:, 2] = Z.ravel()
+    return pos
 
 
 def press_flat(g: WarpFold):
@@ -484,7 +516,12 @@ class Packet:
         return {"a": list(line["a"]), "b": list(line["b"]), "flip": line["flip"], "board": r.get("board")}
 
     def state(self) -> dict:
-        return (self.grid if self.free is None else self.free).state()
+        if self.free is not None:
+            return self.free.state()
+        st = self.grid.state()
+        if self.press and self.p.model == "cad":
+            st["pos"] = join_bends(self.grid, st["pos"]).astype(np.float32)
+        return st
 
 
 def corner_line(pk: Packet) -> dict:
@@ -685,6 +722,8 @@ class CleanFold:
     The board starts at the front left corner of the cloth, which puts all leftover cloth in one place.
     Call advance() until done; then `plan` is the new plan, or None with `message` saying why."""
 
+    CELLS = 420_000         # finest grid to try: more cells than this is too slow to step through
+
     def __init__(self, plan: dict, fmt=mm_text, reach: float = 0.2):
         self.old, self.fmt, self.reach = copy.deepcopy(plan), fmt, reach
         self.plan, self.message, self.done, self.tried = None, "", False, 0
@@ -711,6 +750,7 @@ class CleanFold:
         b = q["board"]
         b["w"], b["l"] = size[::-1] if b["turned"] else size
         b.update(dx=0.0, dy=0.0, left=0.0, front=0.0)
+        q["cloth"]["res"] = self.grid
         self.tried += 1
         r = PlanRun(q, light=True).finish()
         return (q, uneven(r), float(r.packet.grid.H.numpy().max())) if r.ok else None
@@ -722,45 +762,63 @@ class CleanFold:
         at = next((i for i, s in enumerate(steps) if s["kind"] == "board"), None)
         if at is None:
             raise PlanError("Place the board first.")
-        first = PlanRun(dict(self.old, steps=steps[:at]), light=True).finish()
-        if not first.ok:
-            raise PlanError(first.error[1])
-        self.res = r = plan_res(self.old)
-        self.cloth = [first.packet.ext(k)[1] - first.packet.ext(k)[0] for k in (0, 1)]
-        yield
         now = PlanRun(self.old, light=True).finish()
         if not now.ok:
             raise PlanError(now.error[1])
+        yield
         uneven(now)
         high = float(now.packet.grid.H.numpy().max()) + 1.4 * now.packet.grid.th_cloth     # not thicker than now
-        size = [round(v / r) * r for v in board_size(self.old)]
-        good = 2 * r + 1e-6
-        best = None
-        for axis in (0, 1):
-            start, best = size[axis], None
-            n = int(self.reach * start / r)
-            for d in sorted(range(-n, n + 1), key=abs):      # nearest size first
-                size[axis] = start + d * r
-                got = self._try(size) if r < size[axis] <= self.cloth[axis] else None
+        first = plan_res(self.old)
+        s, found = self.old["sheet"], None
+        # sizes are rounded to the grid, so a flap may only reach the edge exactly on a slightly finer one
+        for r in [first] + [q for q in (0.8 * first, 0.6 * first, 0.5 * first)
+                            if q >= 0.5 and s["w"] / q * s["l"] / q <= self.CELLS]:
+            got = None
+            for got in self._search(round(r, 3), steps[:at], high, self.reach if r == first else 0.08):
                 yield
-                if got is None:
-                    continue
-                left = got[1][axis]
-                rank = (got[2] > high, max(0.0, left - r) if left > r + 1e-6 else 0.0)
-                if best is None or rank < best[0]:
-                    best = rank, size[axis]
-                    if rank == (False, 0.0):
-                        break
-            if best is None:
-                raise PlanError("This plan does not fold with any board of a similar size.")
-            size[axis] = best[1]
-        q, left, _ = self._try(size)
-        if max(left) > good:
+            if got and (found is None or got[1] < found[1]):
+                found = got
+            if found and found[1] == 0:
+                break
+        if found is None:
+            raise PlanError("This plan does not fold with any board of a similar size.")
+        q, left, size, r = found
+        if left > 2 * r + 1e-6:
             raise PlanError(f"No board within {self.reach:.0%} of this size gives full layers everywhere. "
                             f"The best is {self.fmt(size[0])} x {self.fmt(size[1])}.")
         self.plan = q
+        short = f" One layer still ends {self.fmt(left)} short." if left else ""
         self.message = (f"Board {self.fmt(q['board']['w'])} x {self.fmt(q['board']['l'])} at the front left corner "
-                        f"(was {self.fmt(self.old['board']['w'])} x {self.fmt(self.old['board']['l'])}).")
+                        f"(was {self.fmt(self.old['board']['w'])} x {self.fmt(self.old['board']['l'])}).{short}")
+
+    def _search(self, r: float, before: list, high: float, reach: float):
+        """Best board on one grid size: yields None while searching, then (plan, leftover, size, grid)."""
+        auto = r == round(plan_res(dict(self.old, cloth=dict(self.old["cloth"], res=0.0))), 3)
+        self.grid = 0.0 if auto else r
+        cloth = PlanRun(dict(self.old, cloth=dict(self.old["cloth"], res=self.grid), steps=before), light=True).finish()
+        if not cloth.ok:
+            raise PlanError(cloth.error[1])
+        cloth = [cloth.packet.ext(k)[1] - cloth.packet.ext(k)[0] for k in (0, 1)]
+        size = [max(1, round(v / r)) * r for v in board_size(self.old)]
+        last = None
+        for axis in (0, 1):
+            start, best = size[axis], None
+            n = int(reach * start / r)
+            for d in sorted(range(-n, n + 1), key=abs):      # nearest size first
+                size[axis] = start + d * r
+                got = self._try(size) if r < size[axis] <= cloth[axis] + 1e-3 else None
+                yield None
+                if got is None:
+                    continue
+                rank = (got[2] > high, got[1][axis])
+                if best is None or rank < best[0]:
+                    best = rank, size[axis], got
+                    if rank == (False, 0.0):
+                        break
+            if best is None:
+                return
+            size[axis], last = best[1], best
+        yield last[2][0], max(last[2][1]), tuple(size), r
 
 
 def describe(s: dict, fmt=mm_text) -> str:

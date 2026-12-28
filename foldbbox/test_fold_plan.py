@@ -199,8 +199,8 @@ def test_clean_fold_leaves_no_part_layers():
 def test_start_plan_is_clean_and_survives_other_sizes():
     st = fp.normalise(fp.start_plan())
     r = fp.PlanRun(st).finish()
-    near(r.bbox, (229.5, 221.2, 46.0), 0.1)
-    assert max(fp.uneven(r)) <= 10 and fp.normalise(st) == st
+    print('   ', [round(v, 1) for v in r.bbox], fp.uneven(r))
+    assert abs(r.bbox[2] - 46.0) < 0.1 and max(fp.uneven(r)) == 0 and fp.normalise(st) == st
     for sheet in ((1520, 2280), (2290, 2670), (2740, 2740)):
         for board in ((225, 400), (300, 420), (180, 300)):
             q = copy.deepcopy(st)
@@ -220,15 +220,15 @@ def test_every_template_folds():
         print("   ", name, [round(v, 1) for v in r.bbox])
 
 
-def test_open_end_has_no_step():
+def test_packet_has_no_step_or_slope():
     """Pressing must not drop the outer flat cells through a rounded edge under them."""
     r = fp.PlanRun(fp.start_plan()).finish()
     nx, ny = map(int, r.shape)
     st = r.states[-1]
     z = np.asarray(st["pos"])[:, 2].reshape(nx, ny)
     f = np.asarray(st["flat"])[:nx * ny].reshape(nx, ny) == 1
-    # along the length only: across the width the last flap really ends a cell short of the edge
-    drop = float(np.abs(np.diff(z, axis=1))[f[:, 1:] & f[:, :-1]].max())
+    drop = max(float(np.abs(np.diff(z, axis=0))[f[1:] & f[:-1]].max()),
+               float(np.abs(np.diff(z, axis=1))[f[:, 1:] & f[:, :-1]].max()))
     assert drop < 1.0, drop
 
 

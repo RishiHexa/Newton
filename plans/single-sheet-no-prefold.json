@@ -1,0 +1,47 @@
+{
+  "name": "Single sheet, no pre-fold",
+  "sheet": {
+    "w": 1520.0,
+    "l": 2280.0,
+    "t": 0.35
+  },
+  "board": {
+    "w": 225.0,
+    "l": 420.0,
+    "t": 2.0,
+    "dx": 0.0,
+    "dy": 0.0,
+    "turned": false,
+    "foldable": true
+  },
+  "cloth": {
+    "model": "cad",
+    "loft": 1.0,
+    "bend": 1.0,
+    "press_kpa": 3.0,
+    "loft_free": 2.0,
+    "res": 0.0
+  },
+  "steps": [
+    {
+      "kind": "board"
+    },
+    {
+      "kind": "wrap",
+      "axis": "x",
+      "method": "fold"
+    },
+    {
+      "kind": "wrap",
+      "axis": "y",
+      "method": "roll"
+    },
+    {
+      "kind": "half",
+      "side": "back",
+      "times": 1
+    }
+  ],
+  "format": "fold-plan",
+  "version": 1
+}

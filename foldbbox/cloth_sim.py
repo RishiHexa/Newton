@@ -26,7 +26,11 @@ DRIFT = 0.7                 # mm: sideways unevenness of the layers
 YIELD = 0.25                # how hard a creased layer resists, in layers of weight on top of it
 ELASTIC = 0.45              # share of the neighbours' movement taken over per pass
 PASSES = 14
-STRETCH = (0.4, 20.0)       # range of the stretch factor
+STRETCH = (0.1, 20.0)       # range of the stretch factor
+REF_KPA = 1.0               # the thickness typed in is the one a thickness gauge gives, at about 1 kPa
+LAYER_KPA = 0.0015          # weight of one layer of sheet, 150 g/m^2
+RECOVER = 0.7               # share of the squeezed-out thickness that comes back when the press is lifted
+PRESS = (0.0, 20.0)         # kPa, range of the press
 STILL = 0.25                # mm/s: settled once 99.9 % of points move slower than this
 
 
@@ -91,10 +95,12 @@ def k_panel_set(x: wp.array(dtype=wp.vec3), rest: wp.array(dtype=wp.vec3), ids: 
 
 @wp.kernel
 def k_columns(x: wp.array(dtype=wp.vec3), order: wp.array(dtype=int), start: wp.array(dtype=int),
-              gap: wp.array(dtype=float), hold: wp.array(dtype=float)):
+              gap: wp.array(dtype=float), hold: wp.array(dtype=float), push: float):
     c = wp.tid()
     a = start[c]
     b = start[c + 1]
+    top = order[b - 1]                  # the press pushes on the top layer
+    x[top] = x[top] - wp.vec3(0.0, 0.0, push * hold[b - 1])
     for r in range(b - 1 - a):          # from the top: the layers above press this one flat
         q = b - 2 - r
         t = order[q]
@@ -109,6 +115,27 @@ def k_columns(x: wp.array(dtype=wp.vec3), order: wp.array(dtype=int), start: wp.
         if x[t][2] < low:
             x[t] = wp.vec3(x[t][0], x[t][1], low)
         low = x[t][2]
+
+
+@wp.func
+def thin(kpa: float, soft: float):
+    """Thickness of a layer under pressure / its thickness at REF_KPA. Van Wyk: the soft part of the thickness goes
+    with 1 / pressure^(1/3), the rest is solid fibre and stays."""
+    return 1.0 - soft + soft * wp.pow((REF_KPA + 0.02) / (kpa + 0.02), 1.0 / 3.0)
+
+
+@wp.kernel
+def k_gap(first: wp.array(dtype=wp.vec3), over: wp.array(dtype=float), press: float, peak: float, soft: float,
+          gap: wp.array(dtype=float)):
+    """first: gap at REF_KPA, share of it that is cloth of this layer, share that is cloth of the layer below."""
+    q = wp.tid()
+    g = first[q]
+    own = over[q] * LAYER_KPA
+    a = thin(peak + own, soft)
+    r = a + RECOVER * (thin(press + own, soft) - a)
+    if press >= peak:
+        r = thin(press + own, soft)
+    gap[q] = g[0] * (1.0 + (g[1] + g[2]) * (r - 1.0))
 
 
 @wp.kernel
@@ -258,11 +285,16 @@ class ClothSim:
 
     def __init__(self, state: dict, shape, cloth_t: float, board_t: float, res: float, device=None, seed: int = 3,
                  crease: float = CREASE, drift: float = DRIFT, loose: float = LOOSE,
-                 stretch: float = 1.0):
-        # tension against weight: a cloth twice as stretchy sags twice as deep into a hollow
-        pull = ELASTIC * PASSES / float(np.clip(stretch, *STRETCH))
+                 stretch: float = 1.0, soft: float = 0.0, press: float = REF_KPA):
+        # A slack cloth holds more length than the packet needs, so it rumples: the height of a wave goes with the
+        # square root of the extra length. It also hangs deeper into a hollow. A taut one is smooth.
+        q = float(np.clip(stretch, *STRETCH))
+        crease *= np.sqrt(q)
+        pull = ELASTIC * PASSES / q ** 0.35
+        buried = BURIED if q <= 1.0 else BURIED ** (1.0 / q ** 0.35)
         self.passes = int(np.clip(np.ceil(pull / ELASTIC), 2, 40))
         self.pull = pull / self.passes
+        self.soft, self.press, self.peak, self.want = float(soft), REF_KPA, REF_KPA, float(np.clip(press, *PRESS))
         self.dev = wp.get_device(device)
         self.shape = nx, ny = tuple(map(int, shape))
         self.cloth_t, self.board_t, self.res = cloth_t, board_t, res
@@ -296,7 +328,7 @@ class ClothSim:
         end = np.repeat(start[1:], np.diff(start))
         over = np.empty(n)
         over[order] = end - 1 - np.arange(n)                # how many layers lie on top of a point
-        w = (BURIED ** over[:self.nc]).reshape(nx, ny)
+        w = (buried ** over[:self.nc]).reshape(nx, ny)
         for _ in range(3):                                  # fades in smoothly where the sheet goes under
             for ax in (0, 1):
                 q = np.pad(w, [(2, 2) if k == ax else (0, 0) for k in (0, 1)], mode="edge")
@@ -327,8 +359,14 @@ class ClothSim:
         self.order = wp.array(order.astype(np.int32), dtype=int, device=self.dev)
         self.start = wp.array(start.astype(np.int32), dtype=int, device=self.dev)
         self.gap = wp.array(gap.astype(np.float32), dtype=float, device=self.dev)
+        cloth = np.where(order < self.nc, half, 0.0)
+        below = np.where(first, 0.0, np.r_[0.0, cloth[:-1]])
+        full = np.maximum(half + np.where(first, 0.0, np.r_[0.0, half[:-1]]), 1e-9)
+        self.first = vec(np.stack([gap, cloth / full, below / full], 1))
+        self.over = wp.array(over[order].astype(np.float32), dtype=float, device=self.dev)
         self.hold = wp.array(hold.astype(np.float32), dtype=float, device=self.dev)
         self._panels(state, X)
+        self.until = 0.5            # s of cloth time it moves at least
         self.time, self.settled, self.speed = 0.0, False, float("nan")
 
     def _panels(self, state, X):
@@ -377,6 +415,13 @@ class ClothSim:
         keep = SINK / (SINK + GRAVITY * DT)
         n = self.nc + self.nb
         for _ in range(substeps):
+            if self.soft > 0.0 and (self.want != self.press or self.time == 0.0):
+                # the press comes down or lifts over about half a second
+                move = max(0.03 * abs(self.want - self.press), 0.02)
+                self.press += float(np.clip(self.want - self.press, -move, move))
+                self.peak = max(self.peak, self.press)
+                wp.launch(k_gap, len(self.over), [self.first, self.over, self.press, self.peak, self.soft, self.gap],
+                          device=self.dev)
             wp.launch(k_predict, n, [self.x, self.v, self.x0, DT, keep], device=self.dev)
             self._elastic(0, self.nc, self.shape, self.pull, self.passes)
             if self.nb:
@@ -387,16 +432,30 @@ class ClothSim:
                                                          self.p_sum], device=self.dev)
                 wp.launch(k_panel_set, len(self.p_ids), [self.x, self.rest, self.p_ids, self.p_id, self.p_mid,
                                                          self.p_inv, self.p_sum], device=self.dev)
-            wp.launch(k_columns, len(self.start) - 1, [self.x, self.order, self.start, self.gap, self.hold],
+            wp.launch(k_columns, len(self.start) - 1, [self.x, self.order, self.start, self.gap, self.hold,
+                                                         SINK * DT * min(4.0 * max(self.press - REF_KPA, 0.0), 40.0)],
                       device=self.dev)
             wp.launch(k_velocity, n, [self.x, self.x0, self.v, DT, 0.6, 400.0], device=self.dev)
             self.time += DT
+
+    def thickness(self) -> float:
+        """Thickness of a layer near the top now / the thickness typed in."""
+        def thin_(p):
+            return 1.0 - self.soft + self.soft * ((REF_KPA + 0.02) / (p + 0.02)) ** (1.0 / 3.0)
+        a = thin_(self.peak)
+        return a + (RECOVER if self.press < self.peak else 1.0) * (thin_(self.press) - a)
+
+    def set_press(self, kpa: float):
+        """Presses harder or lets go; the cloth starts moving again."""
+        self.want = float(np.clip(kpa, *PRESS))
+        self.settled, self.until = False, self.time + 0.5
 
     def check(self) -> bool:
         """Reads the speed back (a few ms). True once the cloth has come to rest, or after 12 s of cloth time."""
         v = np.linalg.norm(self.v.numpy(), axis=1)
         self.speed = float(np.percentile(v, 99.9))
-        self.settled = self.time > 0.5 and (self.speed < STILL or self.time > 12.0)
+        self.settled = self.time > self.until and self.want == self.press and \
+            (self.speed < STILL or self.time > self.until + 11.5)
         return self.settled
 
     def stretch(self, x=None) -> float:

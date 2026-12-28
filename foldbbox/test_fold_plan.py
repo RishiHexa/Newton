@@ -434,6 +434,43 @@ def test_stretch_factor_sets_how_far_cloth_hangs_out():
     assert all(a > b + 10 for a, b in zip(out, out[1:]))
 
 
+def _live(r, **kw):
+    import cloth_sim
+    st, p = r.states[-1], r.params
+    t = float(st["th"][0])
+    return cloth_sim.ClothSim(cloth_sim.bridge(st, r.shape, t, p.board_t, p.res), r.shape, t, p.board_t, p.res, **kw)
+
+
+def _rest(s):
+    while not s.settled:
+        s.step()
+        s.check()
+    return s.extents()[4]
+
+
+def test_stretch_factor_shows_in_the_packet():
+    r = fp.PlanRun(fp.normalise(fp.video_plan())).finish()
+    h = [_rest(_live(r, stretch=q)) for q in (0.1, 1.0, 20.0)]
+    print("    height at stretch 0.1, 1, 20:", np.round(h, 1))
+    assert h[0] + 0.5 < h[1] < h[2] - 5
+
+
+def test_press_thins_the_cloth_and_it_springs_back():
+    r = fp.PlanRun(fp.normalise(fp.video_plan())).finish()
+    s = _live(r, soft=0.3)
+    h = [_rest(s)]
+    for kpa in (5.0, 20.0, 1.0, 0.0):
+        s.set_press(kpa)
+        h.append(_rest(s))
+    print("    height at 1, 5, 20, back to 1, 0 kPa:", np.round(h, 1))
+    assert h[0] > h[1] + 2 > h[2] + 3 and h[2] + 2 < h[3] < h[0] - 0.5 and h[4] > h[3] + 5
+    assert h[2] > r.states[-1]["bbox_extents_mm"][4] * 0.7          # the fibre itself does not go away
+    hard = _live(r, soft=0.0)
+    a = _rest(hard)
+    hard.set_press(20.0)
+    assert a - 3 < _rest(hard) <= a
+
+
 def test_live_cloth_at_any_step():
     """Flat sheet, half-folded sheet and angled folds."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -54,6 +54,10 @@ class PlanError(ValueError):
 
 
 # ------------------------------------------------------------------ plan data
+# settings that only the live cloth uses, with their range: they never change the finished size
+LIVE_ONLY = (("stretch", 0.1, 20.0), ("live_kpa", 0.0, 20.0), ("soft", 0.0, 0.8))
+
+
 def default_plan() -> dict:
     """The fold in the reference video, as a sequence."""
     return {
@@ -63,7 +67,7 @@ def default_plan() -> dict:
                   "left": None, "front": None,      # distance from the cloth's edges; None = centred (+ dx, dy)
                   "turned": False, "foldable": True},
         "cloth": {"model": "cad", "loft": 1.0, "bend": 1.0, "press_kpa": 3.0, "loft_free": 2.0, "res": 0.0,
-                  "press_flat": True, "stretch": 1.0},
+                  "press_flat": True, "stretch": 1.0, "live_kpa": 1.0, "soft": 0.3},
         "steps": [{"kind": "half", "side": "right"}, {"kind": "board"},
                   {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "y", "method": "roll"},
                   {"kind": "half", "side": "back"}],
@@ -117,7 +121,10 @@ RUNS = [
 def run_of(plan: dict) -> int | None:
     """Which ready-made run this plan is, whatever its name. None = changed by the user."""
     def key(p):
-        return json.dumps({k: v for k, v in normalise(p).items() if k != "name"}, sort_keys=True)
+        q = normalise(p)
+        for k, *_ in LIVE_ONLY:
+            del q["cloth"][k]
+        return json.dumps({k: v for k, v in q.items() if k != "name"}, sort_keys=True)
     try:
         k = key(plan)
     except PlanError:
@@ -174,7 +181,8 @@ def normalise(d: dict) -> dict:
                 out[sec][k] = bool(out[sec][k])
             elif isinstance(v, float) or (v is None and out[sec][k] is not None):
                 out[sec][k] = _num(out[sec], k, f"{sec} {k}", -math.inf)
-    out["cloth"]["stretch"] = float(np.clip(out["cloth"]["stretch"], 0.4, 20.0))
+    for k, lo, hi in LIVE_ONLY:
+        out["cloth"][k] = float(np.clip(out["cloth"][k], lo, hi))
     if out["cloth"]["model"] not in ("cad", "cloth"):
         out["cloth"]["model"] = "cad"
     out["steps"] = []

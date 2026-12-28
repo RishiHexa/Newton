@@ -13,7 +13,10 @@ The first start on a computer compiles the fold engine, which can take up to a m
    sequence and drag the board on the top view.
 3. **Fold sequence:** *Add a fold*, then click a step to change it. Drag steps to reorder them, or use Up and Down.
    *Templates* holds ready-made sequences.
-4. **Finished size** updates after every change. Click any card under the 3D view to see the packet at that point.
+4. **Finished size** updates after every change.
+
+To walk through the folding, press *From start* under the 3D view, then *Next* (or the arrow keys). Every single fold
+is described, and the part that moves next is shaded magenta on the packet. The cards below jump to any fold.
 
 | Fold | What it does |
 |---|---|

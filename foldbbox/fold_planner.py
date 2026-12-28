@@ -364,9 +364,100 @@ class App:
         geo.draw(self.v, 1.0 if not self.see else max(0.012, 1 - 0.35 ** (1 / layers)))
         self.v.renderer._shadow_extents = 2.5 * geo.radius     # Newton's default suits a 10 m scene
         self.now = geo
+        self.draw_next_fold(geo)
         if self.framed is None or not 0.8 < geo.radius / self.framed[0] < 1.25 or \
                 np.linalg.norm(geo.center - self.framed[1]) > 0.3 * geo.radius:
             self.frame(self.frame_view)
+
+    # ---------------------------------------------------------------- step by step
+    def go(self, i: int):
+        """Show state i: 0 = flat sheet, then the board and every single fold, in order."""
+        n = len(self.run.states)
+        i = min(max(i, 0), n - 1)
+        st = self.run.states[i]
+        self.sel = st["step"] if st["step"] >= 0 else None
+        self.vi, self.shown, self.redraw = i, None, True
+        if i == n - 1 and self.run.ok:
+            self.sel = self.vi = None
+
+    def fold_text(self, i: int) -> str:
+        """What happened to reach state i, for one single fold (a step can hold several)."""
+        st = self.run.states[i]
+        if st["step"] < 0:
+            return "Lay the sheet flat"
+        rec, step = st["rec"], self.run.plan["steps"][st["step"]]
+        if rec is None:
+            return "Place the board"
+        if "axis" in rec:
+            side = (("left", "right"), ("front", "back"))[rec["axis"]][int(rec["far"])]
+            t = f"Fold {side} part to the {fp.OPPOSITE[side]}"
+        else:
+            t = fp.describe(step, self.fmt)
+        return t + {"rolls": ", board turns over", "folds": ", board folds too"}.get(rec["board"], "")
+
+    def draw_next_fold(self, geo):
+        """On the 3D packet: the line of the NEXT fold, with the part that will move shaded."""
+        states, i = self.run.states, self.view_i
+        rec = states[i + 1]["rec"] if not self.shown and i + 1 < len(states) else None
+        line, poly = None, []
+        if rec:
+            x0, x1, y0, y1, h = geo.ext / MM
+            if "a" in rec:
+                line = rec
+            elif rec["axis"] == 0:
+                line = {"a": [rec["pos"], y0], "b": [rec["pos"], y1], "flip": "R" if rec["far"] else "L"}
+            else:
+                line = {"a": [x0, rec["pos"]], "b": [x1, rec["pos"]], "flip": "L" if rec["far"] else "R"}
+            a, u, n, _ = line_frame(line)
+            poly = _clip_halfplane([np.array(q) for q in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))], a, n)
+            m = 0.06 * max(x1 - x0, y1 - y0)
+            cut = _clip_line_to_rect(a, u, (x0 - m, x1 + m, y0 - m, y1 + m))
+        if len(poly) < 3 or cut is None:
+            self.v.log_lines("next_line", None, None, None)
+            self.v.log_mesh("next_part", wp.zeros(3, dtype=wp.vec3), wp.array([0, 1, 2], dtype=wp.int32), hidden=True)
+            return
+        z = geo.ext[4] + 0.004 * geo.radius
+        ends = [wp.array(np.array([[q[0] * MM, q[1] * MM, z]], np.float32), dtype=wp.vec3) for q in cut]
+        self.v.log_lines("next_line", *ends, rgb(MAGENTA))
+        V = np.array([[q[0] * MM, q[1] * MM, z] for q in poly], np.float32)
+        F = np.array([[0, k, k + 1] for k in range(1, len(V) - 1)], np.int32).ravel()
+        self.v.log_mesh("next_part", wp.array(V, dtype=wp.vec3), wp.array(F, dtype=wp.int32),
+                        normals=wp.array(np.tile([0, 0, 1], (len(V), 1)).astype(np.float32), dtype=wp.vec3),
+                        backface_culling=False, color=rgb(MAGENTA), roughness=1.0, metallic=0.0, opacity=0.30)
+
+    def ui_stepper(self):
+        """Walk through the folding one fold at a time."""
+        ig, s, i, n = self.ig, self.s, self.view_i, len(self.run.states)
+        w = ig.get_content_region_avail().x
+        p = ig.get_cursor_pos()
+        bw, bh = 96 * s, 44 * s
+        ig.push_style_var(ig.StyleVar_.frame_padding, (9 * s, 12 * s))
+        if self.button("Previous", enabled=i > 0, w=bw, tip="Left arrow key"):
+            self.go(i - 1)
+        ig.set_cursor_pos((p.x + w - bw, p.y))
+        if i < n - 1:
+            if self.button("Next", True, w=bw, tip="Right arrow key"):
+                self.go(i + 1)
+        elif self.button("From start", True, enabled=n > 1, w=bw, tip="Go back to the flat sheet"):
+            self.go(0)
+        ig.pop_style_var()
+        i = self.view_i
+        head = f"{i} of {n - 1}:  {self.fold_text(i)}" if i else "Start:  Lay the sheet flat"
+        if i < n - 1:
+            sub, col = f"Next: {self.fold_text(i + 1)}", MAGENTA if self.run.states[i + 1]["rec"] else MUTED
+        elif self.run.error:
+            sub, col = "The plan stops here. See the message on the right.", RED
+        else:
+            sub, col = f"Finished: {self.size(self.run.bbox)}", ORANGE
+        if self.shown:
+            head, sub, col = f"Finished, {fp.MODEL_NAMES[self.shown[0]]}", self.size(self.shown[2]), ORANGE
+        x, room = p.x + bw + 14 * s, w - 2 * (bw + 14 * s)
+        o = ig.get_window_pos()
+        dl = ig.get_window_draw_list()
+        dl.push_clip_rect((o.x + x, o.y), (o.x + x + room, o.y + bh + 30 * s), True)
+        dl.add_text(self.f_bold, 17 * s, (o.x + x, o.y + p.y), self.c(INK), head)
+        dl.add_text(self.f_body, 15 * s, (o.x + x, o.y + p.y + 23 * s), self.c(col), sub)
+        dl.pop_clip_rect()
 
     def frame(self, view: str):
         self.frame_view, g, cam = view, self.now, self.v.camera
@@ -609,8 +700,8 @@ class App:
         io = ig.get_io()
         self.disp = W, H = io.display_size.x, io.display_size.y
         ig.push_font(self.f_body, 16)
-        top, left, right, strip = 54 * s, 404 * s, 346 * s, 94 * s
-        self.free_area = (left + 56 * s, W - right - 56 * s, top + 66 * s, H - strip - 42 * s)
+        top, left, right, strip, bar = 54 * s, 404 * s, 346 * s, 94 * s, 64 * s
+        self.free_area = (left + 56 * s, W - right - 56 * s, top + 66 * s, H - strip - bar - 42 * s)
         F = ig.WindowFlags_
         flags = F.no_decoration | F.no_move | F.no_saved_settings | F.no_bring_to_front_on_focus
         ready = self.run is not None and bool(self.run.states)
@@ -633,6 +724,8 @@ class App:
         if ready:
             panel("states", left + s, H - strip, W - left - right - 2 * s, strip, self.ui_strip, (12, 10),
                   F.horizontal_scrollbar)
+            panel("stepper", left + s, H - strip - bar, W - left - right - 2 * s, bar, self.ui_stepper, (12, 10),
+                  F.no_scrollbar)
             panel("views", left + 14 * s, top + 14 * s, 410 * s, 40 * s, self.ui_views, (0, 0),
                   F.no_background | F.no_scrollbar)
         if not io.want_text_input:
@@ -642,6 +735,10 @@ class App:
                                (ig.Key.o, lambda: self.ask_file("open"))):
                 if io.key_ctrl and ig.is_key_pressed(chord, False):
                     act()
+            if ready and not self.busy():
+                for k, d in ((ig.Key.left_arrow, -1), (ig.Key.right_arrow, 1)):
+                    if ig.is_key_pressed(k):
+                        self.go(self.view_i + d)
             if self.sel is not None and ig.is_key_pressed(ig.Key.delete, False):
                 self.remove(self.sel)
         ig.pop_font()
@@ -1150,10 +1247,7 @@ class App:
                 ig.same_line(0, 6 * s)
             p = ig.get_cursor_screen_pos()
             if ig.invisible_button(f"##st{i}", (w, h)):
-                self.sel = st["step"] if st["step"] >= 0 else None
-                self.vi, self.shown, self.redraw = i, None, True
-                if i == len(r.states) - 1 and r.ok:
-                    self.sel = self.vi = None
+                self.go(i)
             on = i == self.view_i and not self.shown
             hov = ig.is_item_hovered()
             dl = ig.get_window_draw_list()

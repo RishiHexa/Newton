@@ -299,6 +299,28 @@ def test_live_cloth_settles_to_the_fold():
         assert all(-0.2 < a - b < 3.5 for a, b in zip(size, r.bbox)), (name, size, r.bbox)
 
 
+def test_live_cloth_bridges_a_hollow():
+    """In the real run the end flaps leave a gap. Cloth on top spans it and the board stays straight."""
+    import cloth_sim
+    r = fp.PlanRun(fp.normalise(fp.video_plan())).finish()
+    st, p = r.states[-1], r.params
+    s = cloth_sim.ClothSim(st, r.shape, float(st["th"][0]), p.board_t, p.res)
+    while not s.settled:
+        s.step()
+        s.check()
+    X, f = s.x.numpy()[:s.nc].reshape(*s.shape, 3), s.flat
+    ok = f[:, 1:] & f[:, :-1]
+    step = [float(np.percentile(np.abs(np.diff(q.reshape(X.shape)[..., 2], axis=1))[ok], 99.9))
+            for q in (s.exact[:s.nc], X)]
+    print("    steepest step", step, "stretch", s.stretch(s.exact), s.stretch())
+    assert step[1] < 0.5 * step[0] and s.stretch() < 0.5 * s.stretch(s.exact), step
+    Z, part = s.x.numpy()[s.nc:], s.p_id.numpy()
+    for q in range(s.np_):
+        P = Z[s.p_ids.numpy()[part == q] - s.nc]
+        A = np.c_[np.ones(len(P)), P[:, :2] - P[:, :2].mean(0)]
+        assert np.abs(A @ np.linalg.lstsq(A, P[:, 2], rcond=None)[0] - P[:, 2]).max() < 1.0, q
+
+
 def test_live_cloth_at_any_step():
     """Flat sheet, half-folded sheet and angled folds."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

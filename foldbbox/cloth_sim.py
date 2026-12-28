@@ -3,7 +3,8 @@
 A small Warp solver made for a stack of layers, fast enough to watch (Newton VBD needs about half a second per step
 on such a packet, see cloth_settle.py). Every substep:
   1. gravity against air drag, which sets how fast the layers sink;
-  2. cloth elasticity: a point follows its four neighbours, around a rest shape = the fold + light creases;
+  2. cloth elasticity: a point follows its four neighbours. Only the folds keep their bend, plus light creases;
+     everywhere else the sheet wants to be flat, so it bridges hollows and does not stretch into them;
   3. the board's panels are kept rigid;
   4. contact: in every column the layers keep their order and thickness. The weight above flattens a layer,
      the table and the layers below carry it.
@@ -38,26 +39,25 @@ def k_predict(x: wp.array(dtype=wp.vec3), v: wp.array(dtype=wp.vec3), x0: wp.arr
 
 
 @wp.kernel
-def k_elastic(x: wp.array(dtype=wp.vec3), rest: wp.array(dtype=wp.vec3), out: wp.array(dtype=wp.vec3),
+def k_elastic(x: wp.array(dtype=wp.vec3), curl: wp.array(dtype=wp.vec3), out: wp.array(dtype=wp.vec3),
               nx: int, ny: int, k: float):
     i, j = wp.tid()
     t = i * ny + j
-    u = x[t] - rest[t]
     s = wp.vec3(0.0, 0.0, 0.0)
     n = 0.0
     if i > 0:
-        s += x[t - ny] - rest[t - ny]
+        s += x[t - ny]
         n += 1.0
     if i < nx - 1:
-        s += x[t + ny] - rest[t + ny]
+        s += x[t + ny]
         n += 1.0
     if j > 0:
-        s += x[t - 1] - rest[t - 1]
+        s += x[t - 1]
         n += 1.0
     if j < ny - 1:
-        s += x[t + 1] - rest[t + 1]
+        s += x[t + 1]
         n += 1.0
-    out[t] = x[t] + (s / wp.max(n, 1.0) - u) * k
+    out[t] = x[t] + (s / wp.max(n, 1.0) - x[t] - curl[t]) * k
 
 
 @wp.kernel
@@ -196,6 +196,62 @@ def _waves(i: np.ndarray, j: np.ndarray, rng, count: int, lo: float, hi: float) 
     return f / np.sqrt(0.5 * count) / 1.6
 
 
+def _turns(P: np.ndarray, flat: np.ndarray, ax: int) -> np.ndarray:
+    """Points inside a real fold along the axis: the sheet runs another way after it than before it."""
+    Q, f = np.moveaxis(P, ax, 0), np.moveaxis(flat, ax, 0)
+    m, at = len(f), np.arange(len(f))[:, None]
+    before = np.maximum.accumulate(np.where(f, at, -1), axis=0)
+    after = np.minimum.accumulate(np.where(f, at, m)[::-1], axis=0)[::-1]
+    G = np.gradient(Q[..., :2], axis=0)
+    col = np.arange(f.shape[1])[None, :]
+    g0, g1 = G[np.maximum(before - 1, 0), col], G[np.minimum(after + 1, m - 1), col]
+    turn = ((g0 * g1).sum(-1) < 0.5 * np.linalg.norm(g0, axis=-1) * np.linalg.norm(g1, axis=-1)) & ~f
+    # a wrapped edge has no flat part along its length: use the nearest line of the sheet that has
+    known = f | ((before >= 0) & (after < m) & (after - before <= 32))
+    w = np.arange(f.shape[1])[None, :]
+    lo = np.maximum.accumulate(np.where(known, w, -10 ** 6), axis=1)
+    hi = np.minimum.accumulate(np.where(known, w, 10 ** 6)[:, ::-1], axis=1)[:, ::-1]
+    near = np.where(w - lo <= hi - w, lo, hi)
+    ok = (near >= 0) & (near < f.shape[1])
+    turn = np.where(ok, turn[at, np.where(ok, near, 0)], turn)
+    return np.moveaxis(turn, 0, ax)
+
+
+def _parts(free: np.ndarray) -> np.ndarray:
+    """Numbers the connected areas of the mask; -1 outside it."""
+    lab = np.where(free, np.arange(free.size).reshape(free.shape), -1)
+    while True:
+        old = lab.copy()
+        for ax in (0, 1):
+            for way in (1, -1):         # carry the highest number along each unbroken run
+                q = np.moveaxis(lab, ax, 0)[::way]
+                for i in range(1, len(q)):
+                    q[i] = np.where((q[i] >= 0) & (q[i - 1] >= 0), np.maximum(q[i], q[i - 1]), q[i])
+        if (lab == old).all():
+            return lab
+
+
+def _curl(P: np.ndarray, flat=None) -> np.ndarray:
+    """How far each point of the grid P lies from the middle of its neighbours: the shape the cloth keeps by itself.
+    flat: mask of the points outside the folds. With it, only a real fold (the sheet turns back) keeps its bend up or
+    down. Steps where the exact fold drops a layer into a hollow are left out: cloth bridges those."""
+    total, n = np.zeros_like(P), np.zeros(P.shape[:2] + (1,))
+    for ax in (0, 1):
+        Q = np.moveaxis(P, ax, 0)
+        D = np.diff(Q, axis=0)
+        c = np.zeros_like(Q)
+        c[:-1] += D
+        c[1:] -= D
+        if flat is not None:
+            turns = np.moveaxis(_turns(P, flat, ax), ax, 0)
+            c[..., 2] *= turns
+        total += np.moveaxis(c, 0, ax)
+        k = np.full((len(Q), 1, 1), 2.0)
+        k[0] = k[-1] = 1.0
+        n += np.moveaxis(np.broadcast_to(k, Q.shape[:2] + (1,)), 0, ax)
+    return total / n
+
+
 class ClothSim:
     """state: a fold state (pos, board_pos, flat, ...). Call step() once per frame until `settled`."""
 
@@ -246,6 +302,16 @@ class ClothSim:
         def vec(a):
             return wp.array(np.asarray(a, np.float32), dtype=wp.vec3, device=self.dev)
         self.x, self.rest, self.v = vec(x), vec(rest), wp.zeros(n, dtype=wp.vec3, device=self.dev)
+        flat = state.get("flat")
+        flat = None if flat is None else np.asarray(flat)[:self.nc].reshape(nx, ny) == 1
+        self.flat = np.ones((nx, ny), bool) if flat is None else flat
+        curl = _curl(P.reshape(nx, ny, 3), flat) + _curl((rest - X)[:self.nc].reshape(nx, ny, 3))
+        curl = [curl.reshape(-1, 3)]
+        if self.nb:
+            bf = state.get("flat")
+            bf = None if bf is None else np.asarray(bf)[self.nc:].reshape(self.board_shape) == 1
+            curl.append(_curl(B.reshape(*self.board_shape, 3), bf).reshape(-1, 3))
+        self.curl = vec(np.concatenate(curl))
         self._ends = wp.zeros(7, dtype=float, device=self.dev)
         self.x0, self.tmp = wp.zeros_like(self.x), wp.zeros_like(self.x)
         self.order = wp.array(order.astype(np.int32), dtype=int, device=self.dev)
@@ -260,13 +326,19 @@ class ClothSim:
         self.np_ = 0
         if not self.nb:
             return
-        flat = state.get("flat")
+        B, flat = X[self.nc:].reshape(*self.board_shape, 3), state.get("flat")
         flat = np.ones(self.nb, bool) if flat is None else np.asarray(flat)[self.nc:] == 1
-        ids = self.nc + np.flatnonzero(flat)
+        flat = flat.reshape(self.board_shape)
+        part = _parts(~(_turns(B, flat, 0) | _turns(B, flat, 1))).ravel()   # hinged at real folds only
+        ids = self.nc + np.flatnonzero(part >= 0)
         if not len(ids):
             return
-        level, panel = np.unique(np.round(X[ids, 2], 1), return_inverse=True)
+        level, panel = np.unique(part[ids - self.nc], return_inverse=True)
         self.np_ = len(level)
+        rest = X.copy()
+        for q in range(self.np_):
+            rest[ids[panel == q], 2] = np.median(X[ids[panel == q], 2])
+        self.rest = wp.array(rest.astype(np.float32), dtype=wp.vec3, device=self.dev)
         mid = np.stack([[X[ids[panel == p], a].mean() for a in (0, 1)] for p in range(self.np_)])
         inv = []
         for p in range(self.np_):
@@ -282,7 +354,7 @@ class ClothSim:
         self.p_sum = wp.zeros(self.np_, dtype=wp.vec3, device=self.dev)
 
     def _elastic(self, base: int, n: int, shape, k: float, passes: int):
-        a, b, r = self.x[base:base + n], self.tmp[base:base + n], self.rest[base:base + n]
+        a, b, r = self.x[base:base + n], self.tmp[base:base + n], self.curl[base:base + n]
         for _ in range(passes):
             wp.launch(k_elastic, shape, [a, r, b, shape[0], shape[1], k], device=self.dev)
             a, b = b, a
@@ -316,6 +388,18 @@ class ClothSim:
         self.speed = float(np.percentile(v, 99.9))
         self.settled = self.time > 0.5 and (self.speed < STILL or self.time > 12.0)
         return self.settled
+
+    def stretch(self, x=None) -> float:
+        """How much longer the cloth between the folds is than the flat sheet: 99.9th percentile over 5 cells."""
+        P = (self.x.numpy() if x is None else x)[:self.nc].reshape(*self.shape, 3)
+        worst = 1.0
+        for a in (0, 1):
+            r = np.moveaxis(np.linalg.norm(np.diff(P, axis=a), axis=2) / self.res, a, 0)
+            f = np.moveaxis(~_turns(self.exact[:self.nc].reshape(P.shape), self.flat, a), a, 0)
+            n = len(r) - 4
+            r = np.stack([r[k:n + k] for k in range(5)]).mean(0)
+            worst = max(worst, float(np.percentile(r[np.all([f[k:n + k] for k in range(6)], axis=0)], 99.9)))
+        return worst - 1.0
 
     def extents(self) -> list[float]:
         """[x0, x1, y0, y1, height] in mm, cloth and board thickness included."""

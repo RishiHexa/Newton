@@ -231,11 +231,44 @@ def k_sample_max(R: wp.array2d(dtype=float), ox: float, oy: float, cell: float, 
     wp.atomic_max(out, 0, sample(R, ox, oy, cell, q[t][0], q[t][1]))
 
 
+def _keep_edges(g, A, col, f, c, z, t, new, start, first):
+    """A rounded fold edge fills the columns it bulges into, although no flat cloth is stored there. So flat cloth
+    in such a column stays level with the column the bend starts from instead of dropping into the bend."""
+    b = np.flatnonzero((A["w"] == 0) & (A["b_axis"] >= 0))
+    if not len(b):
+        return new
+    h, ucol = g.p.res, c[start]
+    row, end = np.cumsum(first) - 1, np.r_[start[1:], len(f)]
+    step = np.where(A["b_axis"][b] == 0, g.gy, 1) * np.sign(A["b_sign"][b]).astype(np.int64)
+    pair = np.unique(np.stack([col[b], step, np.ceil(A["b_r"][b] / h).astype(np.int64)], 1), axis=0)
+    src = np.full(len(ucol), -1)
+    for d in range(int(pair[:, 2].max()), 0, -1):         # the nearest bend is written last and wins
+        p = pair[pair[:, 2] >= d]
+        to, frm = (np.minimum(np.searchsorted(ucol, q), len(ucol) - 1) for q in (p[:, 0] + d * p[:, 1], p[:, 0]))
+        ok = (ucol[to] == p[:, 0] + d * p[:, 1]) & (ucol[frm] == p[:, 0])
+        src[to[ok]] = frm[ok]
+    far = 1.0e4
+    for _ in range(4):                                    # a bend can start in a column that another bend fills
+        # drop of the source column's layer at or below the same height
+        i = np.searchsorted(row * far + z, src[row] * far + z + 1e-3, side="right") - 1
+        ok = (src[row] >= 0) & (i >= start[src[row]]) & (i < end[src[row]])
+        want = np.where(ok, z - (z[i] - new[i]), 0.0)
+        # never below the stacked height, and every layer at least on top of the one under it
+        run = np.cumsum(t) - t
+        run -= run[start][row]
+        lift = np.maximum.accumulate(np.maximum(want - run, 0.0) + row * far) - row * far
+        nxt = run + np.maximum(lift, 0.0)
+        if np.abs(nxt - new).max() < 1e-4:
+            break
+        new = nxt
+    return new
+
+
 def press_flat(g: WarpFold):
     """Close the air left in a grid packet when a stiff bundle was lifted over a partial layer.
     In every column the flat material drops onto what is under it: same order, same thickness, so nothing can
     pass through anything. Bends follow the two layers they join."""
-    A = {k: getattr(g, k).numpy() for k in ("ix", "iy", "w", "zb", "th", "b_theta", "b_r", "b_zdir")}
+    A = {k: getattr(g, k).numpy() for k in ("ix", "iy", "w", "zb", "th", "b_theta", "b_r", "b_zdir", "b_axis", "b_sign")}
     col = (A["ix"].astype(np.int64) + g.ox) * g.gy + A["iy"] + g.oy
     zb, th = A["zb"].astype(np.float64), A["th"].astype(np.float64)
     f = np.flatnonzero(A["w"] == 1)
@@ -245,6 +278,7 @@ def press_flat(g: WarpFold):
     start = np.flatnonzero(first)
     run = np.cumsum(t) - t
     new = run - run[start][np.cumsum(first) - 1]          # thickness below, within the column
+    new = _keep_edges(g, A, col, f, c, zb[f], t, new, start, first)
     if np.abs(new - zb[f]).max() < 1e-3:
         return
     # height map old -> new per column, as one long table: columns are kept apart by a large offset

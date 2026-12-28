@@ -59,15 +59,60 @@ def rgb(h: str):
     return tuple(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5))
 
 
-def slab(shape, offset: int):
-    """Triangles of a grid drawn as a solid sheet: top (vertices 0..n), underside (n..2n) and the walls."""
-    nx, ny = map(int, shape)
+def rounded(P, flat, m: int = 4):
+    """Draw folds as true curves: the engine stores a bend as a few points, one per cloth cell. Adds m - 1 points
+    between grid lines wherever cloth bends, on a curve through the stored points. Display only."""
+    for _ in range(2):                                    # along the first grid axis, swap, then the other
+        n = len(P)
+        if n > 2:
+            d = np.diff(P, axis=0)
+            c = np.linalg.norm(d, axis=2, keepdims=True)
+            u = d / np.maximum(c, 1e-9)
+            T = np.concatenate([d[:1], P[2:] - P[:-2], d[-1:]])
+            # flat cloth meets a bend level: take the direction from the flat side
+            ff = flat[1:] & flat[:-1]
+            out, inn = np.zeros((n, flat.shape[1]), bool), np.zeros((n, flat.shape[1]), bool)
+            inn[1:], out[:-1] = ff, ff
+            for only, seg in ((inn & ~out, np.concatenate([d[:1], d])), (out & ~inn, np.concatenate([d, d[-1:]]))):
+                T = np.where(only[..., None], seg * [1.0, 1.0, 0.0], T)
+            T /= np.maximum(np.linalg.norm(T, axis=2, keepdims=True), 1e-9)
+            # only where the curve leaves the straight line by a visible amount (mm)
+            off = c[..., 0] * np.maximum(np.linalg.norm(T[:-1] - u, axis=2), np.linalg.norm(T[1:] - u, axis=2))
+            bend = np.flatnonzero(((off > 0.4) & ~ff).any(1))
+            parts, masks, at = [P], [flat], [np.arange(n, dtype=float)]
+            a, b, ta, tb = P[bend], P[bend + 1], T[bend], T[bend + 1]
+            # this length makes the curve a circular arc when both ends lie on one
+            k = c[bend] / (0.5 + 0.5 * np.sqrt(np.clip(0.5 + 0.5 * (ta * tb).sum(2, keepdims=True), 0, 1)))
+            line = ff[bend][..., None]
+            ta, tb = np.where(line, d[bend], ta * k), np.where(line, d[bend], tb * k)
+            for q in range(1, m):
+                t = q / m
+                parts.append((2*t**3 - 3*t**2 + 1) * a + (t**3 - 2*t**2 + t) * ta
+                             + (3*t**2 - 2*t**3) * b + (t**3 - t**2) * tb)
+                masks.append(ff[bend])
+                at.append(bend + t)
+            o = np.argsort(np.concatenate(at), kind="stable")
+            P, flat = np.concatenate(parts)[o], np.concatenate(masks)[o]
+        P, flat = P.swapaxes(0, 1), flat.T
+    return P, flat
+
+
+def solid(P, t: float):
+    """Mesh of a sheet of thickness t around the grid of points P: vertices, triangles, normals.
+    The cut edge has its own vertices, so it is shaded as a crisp face."""
+    nx, ny = P.shape[:2]
+    M = P.reshape(-1, 3)
+    top = grid_indices(nx, ny)
+    N = vertex_normals(M, top) * (0.5 * t)
     g = np.arange(nx * ny).reshape(nx, ny)
     rim = np.concatenate([g[:, 0], g[-1, 1:], g[-2::-1, -1], g[0, -2:0:-1]])
-    nxt = np.roll(rim, -1)
-    walls = np.stack([rim, nxt, nxt + offset, rim, nxt + offset, rim + offset], 1).ravel()
-    top = grid_indices(nx, ny)
-    return np.concatenate([top, top.reshape(-1, 3)[:, ::-1].ravel() + offset, walls]).astype(np.int32)
+    n, r = len(M), len(rim)
+    a = 2 * n + np.arange(r)
+    b = np.roll(a, -1)
+    V = np.concatenate([M + N, M - N, (M + N)[rim], (M - N)[rim]]).astype(np.float32)
+    F = np.concatenate([top, top.reshape(-1, 3)[:, ::-1].ravel() + n,
+                        np.stack([a, b, b + r, a, b + r, a + r], 1).ravel()]).astype(np.int32)
+    return V, F, vertex_normals(V, F)
 
 
 class Geo:
@@ -75,20 +120,24 @@ class Geo:
 
     def __init__(self, st: dict, shape, board_t: float, cloth_t: float):
         # the engine gives the middle of the cloth; draw it with its real thickness, or layers seem to float
-        M = (np.asarray(st["pos"], np.float64) * MM).astype(np.float32)
-        N = vertex_normals(M, grid_indices(*shape)) * (0.5 * cloth_t * MM)
-        P, idx = np.concatenate([M + N, M - N]).astype(np.float32), slab(shape, len(M))
-        self.cloth, self.idx = wp.array(P, dtype=wp.vec3), wp.array(idx, dtype=wp.int32)
-        self.cloth_n = wp.array(vertex_normals(P, idx), dtype=wp.vec3)
+        x0, x1, y0, y1, h = st["bbox_extents_mm"]
+        flat = st.get("flat")
+
+        def mesh(P, shape, t, f):
+            shape = tuple(map(int, shape))
+            f = np.zeros(shape, bool) if f is None else np.asarray(f).reshape(shape) == 1
+            Q, _ = rounded(np.asarray(P, np.float64).reshape(*shape, 3), f)
+            e = 0.5 * t
+            Q = np.clip(Q, [x0 + e, y0 + e, e], [x1 - e, y1 - e, max(h - e, e)])
+            V, F, N = solid(Q * MM, 0.9 * t * MM)      # a hair thinner: touching layers would flicker
+            return wp.array(V, dtype=wp.vec3), wp.array(F, dtype=wp.int32), wp.array(N, dtype=wp.vec3)
+        n = len(st["pos"])
+        self.cloth, self.idx, self.cloth_n = mesh(st["pos"], shape, cloth_t, None if flat is None else flat[:n])
         self.board = None
         B = st.get("board_pos")
         if B is not None and len(B):
-            bx, by = map(int, st["board_shape"])
-            off = np.array([0, 0, 0.5 * board_t])
-            V = (np.concatenate([B + off, B - off]) * MM).astype(np.float32)
-            F = slab((bx, by), len(B))
-            self.board, self.board_i = wp.array(V, dtype=wp.vec3), wp.array(F, dtype=wp.int32)
-            self.board_n = wp.array(vertex_normals(V, F), dtype=wp.vec3)
+            self.board, self.board_i, self.board_n = mesh(B, st["board_shape"], board_t,
+                                                          None if flat is None else flat[n:])
         self.ext = np.array(st["bbox_extents_mm"], np.float64) * MM
         x0, x1, y0, y1, h = self.ext
         a, b = box_edges(x0, x1, y0, y1, 0.0, h)

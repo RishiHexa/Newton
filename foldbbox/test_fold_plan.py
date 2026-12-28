@@ -220,6 +220,18 @@ def test_every_template_folds():
         print("   ", name, [round(v, 1) for v in r.bbox])
 
 
+def test_open_end_has_no_step():
+    """Pressing must not drop the outer flat cells through a rounded edge under them."""
+    r = fp.PlanRun(fp.start_plan()).finish()
+    nx, ny = map(int, r.shape)
+    st = r.states[-1]
+    z = np.asarray(st["pos"])[:, 2].reshape(nx, ny)
+    f = np.asarray(st["flat"])[:nx * ny].reshape(nx, ny) == 1
+    # along the length only: across the width the last flap really ends a cell short of the edge
+    drop = float(np.abs(np.diff(z, axis=1))[f[:, 1:] & f[:, :-1]].max())
+    assert drop < 1.0, drop
+
+
 if __name__ == "__main__":
     want, bad = sys.argv[1:], 0
     for n, f in list(globals().items()):

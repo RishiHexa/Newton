@@ -321,6 +321,29 @@ def test_live_cloth_bridges_a_hollow():
         assert np.abs(A @ np.linalg.lstsq(A, P[:, 2], rcond=None)[0] - P[:, 2]).max() < 1.0, q
 
 
+def test_exact_view_bridges_without_changing_the_size():
+    from cloth_sim import bridge
+    for name, make, *_ in fp.RUNS:
+        r = fp.PlanRun(fp.normalise(make())).finish()
+        p, n = r.params, int(np.prod(r.shape))
+        for k, st in enumerate(r.states):
+            t = float(st["th"][0])
+            b = bridge(st, r.shape, t, p.board_t, p.res)
+            if b is st:
+                continue
+            P, Q = np.asarray(st["pos"]), np.asarray(b["pos"])
+            f = np.asarray(st["flat"])[:n].reshape(r.shape) == 1
+            ok = f[:, 1:] & f[:, :-1]
+            steep = [float(np.abs(np.diff(q[:, 2].reshape(r.shape), axis=1))[ok].max()) for q in (P, Q)]
+            top = Q[:, 2].max() + t / 2
+            print("   ", name, k, "steepest step", np.round(steep, 1), "top", round(float(top), 2), "size", st["bbox_extents_mm"][4])
+            assert np.allclose(P[:, :2], Q[:, :2]) and np.isfinite(Q).all()
+            assert abs(top - st["bbox_extents_mm"][4]) < 0.5 and b["bbox_extents_mm"] is st["bbox_extents_mm"]
+            assert steep[1] <= steep[0] + 0.1
+            if name == "Real run" and k == len(r.states) - 1:
+                assert steep[1] < 0.5 * steep[0]
+
+
 def test_live_cloth_at_any_step():
     """Flat sheet, half-folded sheet and angled folds."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -255,7 +255,8 @@ def _curl(P: np.ndarray, flat=None) -> np.ndarray:
 class ClothSim:
     """state: a fold state (pos, board_pos, flat, ...). Call step() once per frame until `settled`."""
 
-    def __init__(self, state: dict, shape, cloth_t: float, board_t: float, res: float, device=None, seed: int = 3):
+    def __init__(self, state: dict, shape, cloth_t: float, board_t: float, res: float, device=None, seed: int = 3,
+                 crease: float = CREASE, drift: float = DRIFT, loose: float = LOOSE):
         self.dev = wp.get_device(device)
         self.shape = nx, ny = tuple(map(int, shape))
         self.cloth_t, self.board_t, self.res = cloth_t, board_t, res
@@ -292,11 +293,11 @@ class ClothSim:
                 q = np.pad(w, [(2, 2) if k == ax else (0, 0) for k in (0, 1)], mode="edge")
                 w = sum(np.take(q, np.arange(w.shape[ax]) + k, axis=ax) for k in range(5)) / 5
         i, j = np.arange(nx)[:, None] * res, np.arange(ny)[None, :] * res
-        rest[:self.nc, 2] += (CREASE * w * _waves(i, j, rng, 14, 45, 130)).ravel()
+        rest[:self.nc, 2] += (crease * w * _waves(i, j, rng, 14, 45, 130)).ravel()
         for a in (0, 1):                                    # the same for all layers, so none crosses another
-            rest[:self.nc, a] += DRIFT * _waves(X[:self.nc, 0], X[:self.nc, 1], rng, 6, 90, 300)
+            rest[:self.nc, a] += drift * _waves(X[:self.nc, 0], X[:self.nc, 1], rng, 6, 90, 300)
         x = rest.copy()
-        x[:, 2] = X[:, 2] * (1 + LOOSE) + (rest[:, 2] - X[:, 2])
+        x[:, 2] = X[:, 2] * (1 + loose) + (rest[:, 2] - X[:, 2])
         x[self.nc:, :2] = X[self.nc:, :2]
 
         def vec(a):
@@ -408,3 +409,33 @@ class ClothSim:
         wp.launch(k_ends, len(self.x), [self.x, self.nc, self._ends], device=self.dev)
         x0, y0, _, x1, y1, z, zb = map(float, self._ends.numpy())
         return [x0 - e, x1 + e, y0 - e, y1 + e, max(z + e, zb + 0.5 * self.board_t)]
+
+
+def bridge(state: dict, shape, cloth_t: float, board_t: float, res: float, device=None) -> dict:
+    """The exact fold with layers spanning the hollows it dropped them into. Only heights inside the packet change:
+    the outline, the order of the layers and the size stay. A state without such steps comes back as it is."""
+    flat = state.get("flat")
+    if flat is None:
+        return state
+    nx, ny = tuple(map(int, shape))
+    n = nx * ny
+    P = np.asarray(state["pos"], np.float64)
+    Z, f = P[:, 2].reshape(nx, ny), np.asarray(flat)[:n].reshape(nx, ny) == 1
+    # one layer or board thickness is an ordinary edge to lie over, more is a hollow
+    if all(not (np.abs(np.diff(Z, axis=a))[f[1:] & f[:-1] if a == 0 else f[:, 1:] & f[:, :-1]]
+                > 1.5 * max(cloth_t, board_t)).any() for a in (0, 1)):
+        return state
+    s = ClothSim(state, shape, cloth_t, board_t, res, device, crease=0.0, drift=0.0, loose=0.0)
+    while not s.settled:
+        s.step(10)
+        s.check()
+    z, h = s.x.numpy()[:, 2].astype(np.float64), state["bbox_extents_mm"][4]
+    out = dict(state)
+    P = P.copy()
+    P[:, 2] = np.clip(z[:n], 0.5 * cloth_t, h - 0.5 * cloth_t)
+    out["pos"] = P.astype(np.float32)
+    if s.nb:
+        B = np.array(state["board_pos"], np.float64)
+        B[:, 2] = np.clip(z[n:], 0.5 * board_t, h - 0.5 * board_t)
+        out["board_pos"] = B.astype(np.float32)
+    return out

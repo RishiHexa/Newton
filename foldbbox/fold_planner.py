@@ -287,6 +287,7 @@ class App:
         self.job = self.job_dir = None
         self.job_rows, self.shown = {}, None    # results per model; shown = (model name, Geo, bbox)
         self.geo_key, self.geo, self.redraw = None, None, True
+        self.bridged = {}               # step number -> that state as drawn
         self.frame_view, self.framed = "iso", None
         self.run = self.pending = self.clean = None
         self.clean_note = ("", False)      # result of "Make a clean fold", failed?
@@ -511,10 +512,23 @@ class App:
         """The live cloth, while it is the thing on screen."""
         return self.shown[1] if self.shown and self.shown[0] == "live" else None
 
+    def shown_state(self) -> dict:
+        """The step on screen, with cloth spanning hollows. Its size is the exact one."""
+        st, p = self.run.states[self.view_i], self.run.params
+        old = self.bridged.get(self.view_i)
+        if old is None or old[0] is not st:
+            try:
+                self.bridged[self.view_i] = st, cloth_sim.bridge(st, self.run.shape, float(st["th"][0]), p.board_t,
+                                                                p.res)
+            except (RuntimeError, MemoryError) as ex:   # out of graphics memory: show the plain fold
+                print(ex, file=sys.stderr)
+                self.bridged[self.view_i] = st, st
+        return self.bridged[self.view_i][1]
+
     def start_cloth(self):
         """Turn the step on screen into soft cloth and let it settle."""
         p = self.run.params
-        st = self.run.states[self.view_i]
+        st = self.shown_state()
         try:
             geo = LiveGeo(st, self.run.shape, p.board_t, float(st["th"][0]), p.res)
         except (RuntimeError, MemoryError) as ex:       # the graphics card is out of memory
@@ -533,7 +547,7 @@ class App:
         else:
             st = self.run.states[self.view_i]
             if self.geo_key is not st:
-                self.geo_key, self.geo = st, Geo(st, self.run.shape, self.run.params.board_t,
+                self.geo_key, self.geo = st, Geo(self.shown_state(), self.run.shape, self.run.params.board_t,
                                                   float(st["th"][0]))
             geo = self.geo
         # see through: many layers add up, so each one gets fainter the thicker the packet is

@@ -1043,6 +1043,9 @@ def compare(plan: dict, out_dir: str, models=("cad", "cloth", "settle"), log=lam
                 if "unchanged" in info["notes"]:
                     raise PlanError("The physics run was not stable for this plan, so it has no result.")
                 note = "" if info.get("settled") else "the cloth had not come to rest, so this size is approximate"
+            else:
+                from cloth_sim import bridge
+                end = bridge(end, run.shape, float(end["th"][0]), run.params.board_t, run.params.res)
             x0, x1, y0, y1, h = end["bbox_extents_mm"]
             res["rows"][m] = {"bbox": [x1 - x0, y1 - y0, h], "note": note}
             np.savez(os.path.join(out_dir, f"{m}.npz"), pos=end["pos"], shape=run.shape,

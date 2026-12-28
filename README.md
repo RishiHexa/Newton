@@ -56,10 +56,12 @@ magenta the fold line.
 - Sizes are rounded to the precision grid (5 mm for a bed sheet, finer for small sheets). The app says so when it
   rounds. Choose a finer one under *Cloth and accuracy*.
 - *Turn into cloth* (above the 3D view) loosens the fold on screen and lets it settle as soft cloth, live. *Again*
-  repeats it, *Exact fold* goes back. Only the real folds keep their bend, so the cloth spans hollows that the exact
-  fold drops into. It shows how the packet looks and is not measured against real cloth: the creases are random and
+  repeats it, *Exact fold* goes back. Only the real folds keep their bend, so the cloth spans hollows.
+  It shows how the packet looks and is not measured against real cloth: the creases are random and
   add 1 to 2.5 mm of height, so take the size from *Finished size*.
 - *Compare methods* folds the same plan three ways: exact, cloth-like, and with Newton cloth physics.
+- Where the fold leaves a hollow, for example between two end flaps, the layers above are drawn spanning it. Only
+  heights inside the packet change, not its size.
 
 ## Files
 

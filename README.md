@@ -60,6 +60,9 @@ magenta the fold line.
   It shows how the packet looks and is not measured against real cloth: the creases are random and
   add 1 to 2.5 mm of height, so take the size from *Finished size*.
 - *Compare methods* folds the same plan three ways: exact, cloth-like, and with Newton cloth physics.
+- *Stretch factor*, under *Cloth and accuracy*, sets how taut the live cloth is (0.4 to 20, normally 1). Low: it spans
+  steps and keeps its creases. High: it hangs down sooner and the creases flatten. The finished size does not change.
+- Folds are drawn as nested half ellipses between the layers they join, so layers do not cut through each other.
 - Where the fold leaves a hollow, for example between two end flaps, the layers above are drawn spanning it. Only
   heights inside the packet change, not its size.
 
@@ -69,6 +72,7 @@ magenta the fold line.
 |---|---|
 | `foldbbox/fold_planner.py` | the app (Newton ViewerGL and ImGui) |
 | `foldbbox/fold_plan.py` | plan format, runner and command line: `python foldbbox/fold_plan.py plans/reference-video.json` |
+| `foldbbox/bends.py` | draws folds so that layers never cross |
 | `foldbbox/cloth_sim.py` | the live cloth behind *Turn into cloth* (Warp) |
 | `foldbbox/fold_warp.py`, `fold_line.py`, `cloth_settle.py` | fold engines |
 | `foldbbox/view_fold.py` | the earlier engineering viewer |

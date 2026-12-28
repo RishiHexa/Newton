@@ -26,6 +26,7 @@ DRIFT = 0.7                 # mm: sideways unevenness of the layers
 YIELD = 0.25                # how hard a creased layer resists, in layers of weight on top of it
 ELASTIC = 0.45              # share of the neighbours' movement taken over per pass
 PASSES = 14
+STRETCH = (0.4, 20.0)       # range of the stretch factor
 STILL = 0.25                # mm/s: settled once 99.9 % of points move slower than this
 
 
@@ -256,7 +257,12 @@ class ClothSim:
     """state: a fold state (pos, board_pos, flat, ...). Call step() once per frame until `settled`."""
 
     def __init__(self, state: dict, shape, cloth_t: float, board_t: float, res: float, device=None, seed: int = 3,
-                 crease: float = CREASE, drift: float = DRIFT, loose: float = LOOSE):
+                 crease: float = CREASE, drift: float = DRIFT, loose: float = LOOSE,
+                 stretch: float = 1.0):
+        # tension against weight: a cloth twice as stretchy sags twice as deep into a hollow
+        pull = ELASTIC * PASSES / float(np.clip(stretch, *STRETCH))
+        self.passes = int(np.clip(np.ceil(pull / ELASTIC), 2, 40))
+        self.pull = pull / self.passes
         self.dev = wp.get_device(device)
         self.shape = nx, ny = tuple(map(int, shape))
         self.cloth_t, self.board_t, self.res = cloth_t, board_t, res
@@ -273,6 +279,9 @@ class ClothSim:
         # columns: who lies on whom, and how close two neighbours may come (never less than in the exact fold)
         c = np.floor((X[:, :2] - X[:, :2].min(0)) / res + 1e-4).astype(np.int64)
         key = c[:, 0] * (c[:, 1].max() + 1) + c[:, 1]
+        if state.get("pile") is not None:
+            pile = np.asarray(state["pile"])
+            key = np.where(pile >= 0, pile, pile.max() + 1 + np.arange(n))
         order = np.lexsort((X[:, 2], key))
         k, z = key[order], X[order, 2]
         first = np.r_[True, k[1:] != k[:-1]]
@@ -369,7 +378,7 @@ class ClothSim:
         n = self.nc + self.nb
         for _ in range(substeps):
             wp.launch(k_predict, n, [self.x, self.v, self.x0, DT, keep], device=self.dev)
-            self._elastic(0, self.nc, self.shape, ELASTIC, PASSES)
+            self._elastic(0, self.nc, self.shape, self.pull, self.passes)
             if self.nb:
                 self._elastic(self.nc, self.nb, self.board_shape, 0.9, 4)
             if self.np_:

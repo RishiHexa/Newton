@@ -344,6 +344,96 @@ def test_exact_view_bridges_without_changing_the_size():
                 assert steep[1] < 0.5 * steep[0]
 
 
+def crossings(Q, res, deep, lines=12):
+    """How often two pieces of the drawn cloth Q (nx, ny, 3) cross by more than `deep` mm, in cuts along both axes."""
+    def off(a, b, c):       # distance of c from the line a-b
+        d = b - a
+        return (d[..., 0] * (c[..., 1] - a[..., 1]) - d[..., 1] * (c[..., 0] - a[..., 0])) / \
+            np.maximum(np.hypot(d[..., 0], d[..., 1]), 1e-9)
+    total = 0
+    for ax in (0, 1):
+        P = np.moveaxis(Q, ax, 0)
+        o = P[..., 1 - ax]
+        level, same = np.median(o, axis=0), np.ptp(o, axis=0) < 0.6 * res
+        c = np.flatnonzero(same)
+        for Y in np.linspace(level.min(), level.max(), lines + 2)[1:-1]:
+            Y = level[c[np.argmin(np.abs(level[c] - Y))]]
+            js = np.flatnonzero((np.abs(level - Y) < 0.12 * res) & same)
+            A, B = (np.concatenate([q[:, j][:, [ax, 2]] for j in js]) for q in (P[:-1], P[1:]))
+            who = np.concatenate([np.arange(len(P) - 1) + 10 ** 6 * k for k in range(len(js))])
+            s = np.argsort(np.minimum(A, B)[:, 0])
+            A, B, who = A[s], B[s], who[s]
+            lo, hi = np.minimum(A, B), np.maximum(A, B)
+            end = np.searchsorted(lo[:, 0], hi[:, 0], "right")
+            for i in range(len(A)):
+                k = np.arange(i + 1, end[i])
+                k = k[(lo[k, 1] < hi[i, 1]) & (hi[k, 1] > lo[i, 1]) & (np.abs(who[k] - who[i]) > 2)]
+                a, b = off(A[i], B[i], A[k]), off(A[i], B[i], B[k])
+                c_, d = off(A[k], B[k], A[i]), off(A[k], B[k], B[i])
+                total += int(((a * b < 0) & (c_ * d < 0) & (np.minimum(abs(a), abs(b)) > deep)
+                              & (np.minimum(abs(c_), abs(d)) > deep)).sum())
+    return total
+
+
+def _no_crossings(cases):
+    import cloth_sim
+    import fold_planner as app
+    for name, plan_, model in cases:
+        plan_["cloth"]["model"] = model
+        r = fp.PlanRun(fp.normalise(plan_)).finish()
+        st, p = r.states[-1], r.params
+        t = float(st["th"][0])
+        st = cloth_sim.bridge(st, r.shape, t, p.board_t, p.res)
+        size = st["bbox_extents_mm"]
+        still = app.Geo(st, r.shape, p.board_t, t, p.res)
+        live = app.LiveGeo(st, r.shape, p.board_t, t, p.res)
+        n = live.sheet.n
+        V = still.cloth.numpy()
+        exact = 500.0 * (V[:n] + V[n:2 * n]).reshape(*live.sheet.dim, 3)
+        while not live.sim.settled:
+            live.advance()
+        found = [crossings(q, p.res, 0.25 * t) for q in (exact, 1000.0 * live.sheet.mid.numpy())]
+        ends = [exact[..., 0].min(), exact[..., 0].max(), exact[..., 1].min(), exact[..., 1].max()]
+        print("   ", name, model, "crossings exact, live", found, "edge to size", np.round(np.subtract(ends, size[:4]), 1))
+        assert max(found) <= 5 and np.abs(np.subtract(ends, size[:4])).max() < 1.0, name
+
+
+def test_layers_do_not_cross_single_sheet():
+    """The single sheet and rigid board that once showed it, both methods."""
+    q = fp.video_plan()
+    q["sheet"].update(w=1520.0, l=2280.0)
+    q["board"].update(dx=267.5, dy=0.0, foldable=False)
+    _no_crossings([("single", q, "cloth"), ("single", q, "cad")])
+
+
+def test_layers_do_not_cross_video():
+    _no_crossings([("video", fp.video_plan(), "cloth"), ("video", fp.video_plan(), "cad")])
+
+
+def test_layers_do_not_cross_best_and_centred():
+    _no_crossings([("best", fp.start_plan(), "cad"), ("centred", fp.centred_plan(), "cad")])
+
+
+def test_stretch_factor_sets_how_far_cloth_hangs_out():
+    """Cloth over the edge of a 20 mm block: the stretchier, the sooner it reaches the table."""
+    import cloth_sim
+    h, ny = 5.0, 40
+    X, Y = np.meshgrid((np.arange(120) + 0.5) * h, (np.arange(ny) + 0.5) * h, indexing="ij")
+    P = np.stack([X, Y, np.where(X < 200, 20.2, 0.2)], -1).reshape(-1, 3)
+    B = np.stack([X[:40], Y[:40], np.full((40, ny), 10.0)], -1).reshape(-1, 3)
+    st = dict(pos=P, board_pos=B, board_shape=(40, ny), flat=np.ones(len(P) + len(B), int))
+    out = []
+    for q in (0.4, 1.0, 3.0, 20.0):
+        s = cloth_sim.ClothSim(st, (120, ny), 0.4, 20.0, h, stretch=q, crease=0.0, drift=0.0, loose=0.0)
+        while not s.settled:
+            s.step()
+            s.check()
+        z = s.x.numpy()[:s.nc, 2].reshape(120, ny)[:, 20]
+        out.append(float(X[np.flatnonzero(z < 1.0)[0], 0] - 200))
+    print("    reaches the table after", out, "mm")
+    assert all(a > b + 10 for a, b in zip(out, out[1:]))
+
+
 def test_live_cloth_at_any_step():
     """Flat sheet, half-folded sheet and angled folds."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

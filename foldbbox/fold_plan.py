@@ -63,7 +63,7 @@ def default_plan() -> dict:
                   "left": None, "front": None,      # distance from the cloth's edges; None = centred (+ dx, dy)
                   "turned": False, "foldable": True},
         "cloth": {"model": "cad", "loft": 1.0, "bend": 1.0, "press_kpa": 3.0, "loft_free": 2.0, "res": 0.0,
-                  "press_flat": True},
+                  "press_flat": True, "stretch": 1.0},
         "steps": [{"kind": "half", "side": "right"}, {"kind": "board"},
                   {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "y", "method": "roll"},
                   {"kind": "half", "side": "back"}],
@@ -174,6 +174,7 @@ def normalise(d: dict) -> dict:
                 out[sec][k] = bool(out[sec][k])
             elif isinstance(v, float) or (v is None and out[sec][k] is not None):
                 out[sec][k] = _num(out[sec], k, f"{sec} {k}", -math.inf)
+    out["cloth"]["stretch"] = float(np.clip(out["cloth"]["stretch"], 0.4, 20.0))
     if out["cloth"]["model"] not in ("cad", "cloth"):
         out["cloth"]["model"] = "cad"
     out["steps"] = []
@@ -574,8 +575,24 @@ class Packet:
         if self.free is not None:
             return self.free.state()
         st = self.grid.state()
-        if self.press and self.p.model == "cad":
-            st["pos"] = join_bends(self.grid, st["pos"]).astype(np.float32)
+        st["pos"] = join_bends(self.grid, st["pos"]).astype(np.float32)
+        w, ax, ix, iy = (getattr(self.grid, k).numpy().astype(np.int64) for k in ("w", "b_axis", "ix", "iy"))
+        st["b_axis"] = np.where(w == 0, ax, -1)                         # for drawing the folds, see bends.py
+        # flat cloth lies on the grid: the engine's small sideways nudges against overlaps are not needed any more
+        n, h = len(st["pos"]), self.p.res
+        sh = tuple(map(int, self.grid.shape))
+        flat = (w[:n] == 1).reshape(sh)
+        for a, cell in ((0, ix), (1, iy)):
+            x = (cell[:n].reshape(sh) + 0.5) * h
+            b = np.moveaxis(st["b_axis"][:n].reshape(sh) == a, a, 0)
+            by = np.zeros_like(b)                                       # next to a fold it reaches the cell's edge
+            by[1:] |= b[:-1]
+            by[:-1] |= b[1:]
+            old = st["pos"][:, a].reshape(sh)
+            x = x + np.where(np.moveaxis(by, 0, a), 0.5 * h * np.sign(old - x), 0.0)
+            st["pos"][:, a] = np.where(flat, x, old).ravel()
+        # the pile each flat point is in; a point inside a fold is in none
+        st["pile"] = np.where(w == 1, (ix - ix.min()) * (np.ptp(iy) + 1) + iy - iy.min(), -1)
         return st
 
 
@@ -1050,6 +1067,7 @@ def compare(plan: dict, out_dir: str, models=("cad", "cloth", "settle"), log=lam
             res["rows"][m] = {"bbox": [x1 - x0, y1 - y0, h], "note": note}
             np.savez(os.path.join(out_dir, f"{m}.npz"), pos=end["pos"], shape=run.shape,
                      board_shape=end["board_shape"], ext=end["bbox_extents_mm"],
+                     **{k: end[k] for k in ("flat", "b_axis") if m != "settle" and k in end},
                      board_pos=np.zeros((0, 3)) if end.get("board_pos") is None else end["board_pos"])
         except Exception as ex:      # one model failing must not hide the others
             res["rows"][m] = {"error": str(ex) or type(ex).__name__}

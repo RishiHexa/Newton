@@ -30,6 +30,7 @@ import warp as wp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import bends  # noqa: E402
 import cloth_sim  # noqa: E402
 import fold_plan as fp  # noqa: E402
 from fold_line import flip_side_counts, line_frame  # noqa: E402
@@ -124,25 +125,33 @@ def solid(P, t: float):
 class Geo:
     """One static state on the GPU (metres), made when it is first shown."""
 
-    def __init__(self, st: dict, shape, board_t: float, cloth_t: float):
+    def __init__(self, st: dict, shape, board_t: float, cloth_t: float, res: float = 5.0):
         # the engine gives the middle of the cloth; draw it with its real thickness, or layers seem to float
         x0, x1, y0, y1, h = st["bbox_extents_mm"]
         flat = st.get("flat")
 
-        def mesh(P, shape, t, f):
+        folds, dev = bends.Bends(st, shape, cloth_t, board_t, res), wp.get_device()
+
+        def mesh(name, P, shape, t, f):
             shape = tuple(map(int, shape))
             f = np.zeros(shape, bool) if f is None else np.asarray(f).reshape(shape) == 1
-            Q, _ = rounded(np.asarray(P, np.float64).reshape(*shape, 3), f)
+            where = []
+            Q, _ = rounded(np.asarray(P, np.float64).reshape(*shape, 3), f, where=where)
+            made = folds.on(name, where, dev)
+            if made:
+                q = wp.array(Q.astype(np.float32), dtype=wp.vec3, device=dev)
+                bends.apply(q, wp.clone(q), made)
+                Q = q.numpy().astype(np.float64)
             e = 0.5 * t
             Q = np.clip(Q, [x0 + e, y0 + e, e], [x1 - e, y1 - e, max(h - e, e)])
             V, F, N = solid(Q * MM, 0.9 * t * MM)      # a hair thinner: touching layers would flicker
             return wp.array(V, dtype=wp.vec3), wp.array(F, dtype=wp.int32), wp.array(N, dtype=wp.vec3)
         n = len(st["pos"])
-        self.cloth, self.idx, self.cloth_n = mesh(st["pos"], shape, cloth_t, None if flat is None else flat[:n])
+        self.cloth, self.idx, self.cloth_n = mesh("cloth", st["pos"], shape, cloth_t, None if flat is None else flat[:n])
         self.board = None
         B = st.get("board_pos")
         if B is not None and len(B):
-            self.board, self.board_i, self.board_n = mesh(B, st["board_shape"], board_t,
+            self.board, self.board_i, self.board_n = mesh("board", B, st["board_shape"], board_t,
                                                           None if flat is None else flat[n:])
         self._box(st["bbox_extents_mm"])
 
@@ -176,7 +185,7 @@ class Geo:
 class LiveSheet:
     """Drawing mesh of a sheet that moves with the live cloth: the smooth curves of the exact fold, on the GPU."""
 
-    def __init__(self, P, flat, shape, t: float, dev):
+    def __init__(self, P, flat, shape, t: float, dev, folds, name: str):
         shape = tuple(map(int, shape))
         flat = np.zeros(shape, bool) if flat is None else np.asarray(flat).reshape(shape) == 1
         where = []
@@ -186,6 +195,7 @@ class LiveSheet:
         self.smooth = wp.array(Q.astype(np.float32), dtype=wp.vec3, device=dev)
         self.ai, self.aj = (wp.array(w.astype(np.float32), dtype=float, device=dev) for w in where)
         self.mid = wp.zeros((nx, ny), dtype=wp.vec3, device=dev)
+        self.made = folds.on(name, where, dev)
         g = np.arange(self.n).reshape(nx, ny)
         rim = np.concatenate([g[:, 0], g[-1, 1:], g[-2::-1, -1], g[0, -2:0:-1]])
         i, j = np.divmod(rim, ny)
@@ -202,9 +212,10 @@ class LiveSheet:
         self.exact = wp.array(np.asarray(P, np.float32), dtype=wp.vec3, device=dev)
         self.dev = dev
 
-    def update(self, x):
+    def update(self, x, squeeze: float):
         wp.launch(cloth_sim.k_mid, self.dim, [x, self.exact, self.ny, self.ai, self.aj, self.smooth, self.mid],
                   device=self.dev)
+        bends.apply(self.mid, self.smooth, self.made, MM, squeeze)
         wp.launch(cloth_sim.k_faces, self.dim, [self.mid, self.half, self.n, self.vert, self.nrm], device=self.dev)
         wp.launch(cloth_sim.k_rim, len(self.rim), [self.rim, self.inner, self.n, self.vert, self.nrm],
                   device=self.dev)
@@ -214,25 +225,27 @@ class LiveGeo(Geo):
     """The folded sheet as live cloth: advance() once per frame."""
     rgb = tuple(0.72 * c for c in CLOTH_RGB)        # less bright, so the creases show
 
-    def __init__(self, st: dict, shape, board_t: float, cloth_t: float, res: float):
-        self.sim = s = cloth_sim.ClothSim(st, shape, cloth_t, board_t, res)
+    def __init__(self, st: dict, shape, board_t: float, cloth_t: float, res: float, stretch: float = 1.0):
+        self.sim = s = cloth_sim.ClothSim(st, shape, cloth_t, board_t, res, stretch=stretch)
         flat = st.get("flat")
         f = (None, None) if flat is None else (flat[:s.nc], flat[s.nc:])
-        self.sheet = LiveSheet(st["pos"], f[0], shape, cloth_t, s.dev)
-        self.panel = LiveSheet(st["board_pos"], f[1], s.board_shape, board_t, s.dev) \
+        folds, self.exact_h = bends.Bends(st, shape, cloth_t, board_t, res), st["bbox_extents_mm"][4]
+        self.sheet = LiveSheet(st["pos"], f[0], shape, cloth_t, s.dev, folds, "cloth")
+        self.panel = LiveSheet(st["board_pos"], f[1], s.board_shape, board_t, s.dev, folds, "board") \
             if s.nb and min(s.board_shape) > 2 else None
         self.frames, self.board = 0, None
         self._update()
 
     def _update(self):
         s = self.sim
-        self.sheet.update(s.x[:s.nc])
-        self.cloth, self.idx, self.cloth_n = self.sheet.vert, self.sheet.idx, self.sheet.nrm
-        if self.panel:
-            self.panel.update(s.x[s.nc:])
-            self.board, self.board_i, self.board_n = self.panel.vert, self.panel.idx, self.panel.nrm
         if self.frames % 3 == 0 or s.settled:
             self._box(s.extents())
+        squeeze = min(1.0, self.exact_h * MM / float(self.ext[4]))      # a loose fold is taller, not deeper
+        self.sheet.update(s.x[:s.nc], squeeze)
+        self.cloth, self.idx, self.cloth_n = self.sheet.vert, self.sheet.idx, self.sheet.nrm
+        if self.panel:
+            self.panel.update(s.x[s.nc:], squeeze)
+            self.board, self.board_i, self.board_n = self.panel.vert, self.panel.idx, self.panel.nrm
 
     def advance(self):
         self.frames += 1
@@ -500,8 +513,9 @@ class App:
         try:
             with np.load(os.path.join(self.job_dir.name, f"{m}.npz")) as z:
                 st = {"pos": z["pos"], "board_pos": z["board_pos"], "board_shape": z["board_shape"],
-                      "bbox_extents_mm": z["ext"]}
-                self.shown = (m, Geo(st, z["shape"], self.plan["board"]["t"], self.plan["sheet"]["t"]), self.job_rows[m]["bbox"])
+                      "bbox_extents_mm": z["ext"], **{k: z[k] for k in ("flat", "b_axis") if k in z}}
+                self.shown = (m, Geo(st, z["shape"], self.plan["board"]["t"], self.plan["sheet"]["t"],
+                                     self.run.params.res if self.run else 5.0), self.job_rows[m]["bbox"])
         except OSError as ex:
             self.say(f"Could not load this result: {ex}", True)
             return
@@ -530,7 +544,8 @@ class App:
         p = self.run.params
         st = self.shown_state()
         try:
-            geo = LiveGeo(st, self.run.shape, p.board_t, float(st["th"][0]), p.res)
+            geo = LiveGeo(st, self.run.shape, p.board_t, float(st["th"][0]), p.res,
+                          self.plan["cloth"]["stretch"])
         except (RuntimeError, MemoryError) as ex:       # the graphics card is out of memory
             print(ex, file=sys.stderr)
             self.say("Not enough graphics memory for the live cloth. Choose a coarser precision.", True)
@@ -548,7 +563,7 @@ class App:
             st = self.run.states[self.view_i]
             if self.geo_key is not st:
                 self.geo_key, self.geo = st, Geo(self.shown_state(), self.run.shape, self.run.params.board_t,
-                                                  float(st["th"][0]))
+                                                  float(st["th"][0]), self.run.params.res)
             geo = self.geo
         # see through: many layers add up, so each one gets fainter the thicker the packet is
         layers = max(1.0, geo.ext[4] / MM / (self.plan["sheet"]["t"] * self.plan["cloth"]["loft"]))
@@ -1270,6 +1285,18 @@ class App:
         self.text("Precision", INK, wrap=False)
         if json.dumps(c) != old:
             self.changed()
+        # only the live cloth uses this, so the plan is not folded again
+        v = self.number("clothstretch", c["stretch"], "", 1.0, 1, w)
+        ig.same_line()
+        self.text("Stretch factor (live cloth)", INK, wrap=False)
+        self.text("For Turn into cloth. Below 1 the cloth is taut: it spans steps and keeps its creases. Above 1 it "
+                  "hangs down sooner and the creases flatten. "
+                  "It does not change the finished size.", MUTED, size=14)
+        v = min(max(v, cloth_sim.STRETCH[0]), cloth_sim.STRETCH[1])
+        if v != c["stretch"]:
+            c["stretch"] = v
+            if self.live:
+                self.start_cloth()
 
     # ---------------------------------------------------------------- right: result, top view, methods
     def ui_result(self):

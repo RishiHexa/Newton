@@ -276,6 +276,42 @@ def test_packet_has_no_step_or_slope():
     assert drop < 1.0, drop
 
 
+def _settle(r, k=-1):
+    import cloth_sim
+    st, p = r.states[k], r.params
+    s = cloth_sim.ClothSim(st, r.shape, float(st["th"][0]), p.board_t, p.res)
+    before = s.extents()[4]
+    while not s.settled:
+        s.step()
+        s.check()
+    e = s.extents()
+    assert np.isfinite(s.x.numpy()).all() and s.time < 6, s.time
+    return before, (e[1] - e[0], e[3] - e[2], e[4])
+
+
+def test_live_cloth_settles_to_the_fold():
+    """The button "Turn into cloth": starts loose, comes to rest a little above the exact size, never below it."""
+    for name, make, *_ in fp.RUNS:
+        r = fp.PlanRun(fp.normalise(make())).finish()
+        before, size = _settle(r)
+        print("   ", name, round(before, 1), "->", [round(v, 1) for v in size], "exact", [round(v, 1) for v in r.bbox])
+        assert before > 1.3 * r.bbox[2], before
+        assert all(-0.2 < a - b < 3.5 for a, b in zip(size, r.bbox)), (name, size, r.bbox)
+
+
+def test_live_cloth_at_any_step():
+    """Flat sheet, half-folded sheet and angled folds."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    angled = fp.PlanRun(fp.load_plan(os.path.join(here, "plans", "angled-corners.json"))).finish()
+    start = fp.PlanRun(fp.start_plan()).finish()
+    for r, ks in ((start, (0, 1, 2, 5)), (angled, range(len(angled.states)))):
+        for k in ks:
+            _, size = _settle(r, k)
+            exact = r.states[k]["bbox"]
+            print("   ", k, [round(v, 1) for v in size], "exact", [round(v, 1) for v in exact])
+            assert all(abs(a - b) < 5 for a, b in zip(size, exact)) and size[2] > exact[2] - 0.2, (k, size, exact)
+
+
 if __name__ == "__main__":
     want, bad = sys.argv[1:], 0
     for n, f in list(globals().items()):

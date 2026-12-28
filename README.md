@@ -55,6 +55,9 @@ magenta the fold line.
   to see the loose packet. Plans with an angled fold are not pressed yet, so their height can read a little high.
 - Sizes are rounded to the precision grid (5 mm for a bed sheet, finer for small sheets). The app says so when it
   rounds. Choose a finer one under *Cloth and accuracy*.
+- *Turn into cloth* (above the 3D view) loosens the fold on screen and lets it settle as soft cloth, live. *Again*
+  repeats it, *Exact fold* goes back. It shows how the packet looks: the creases are random and add about 2.5 mm of
+  height, so take the size from *Finished size*.
 - *Compare methods* folds the same plan three ways: exact, cloth-like, and with Newton cloth physics.
 
 ## Files
@@ -63,6 +66,7 @@ magenta the fold line.
 |---|---|
 | `foldbbox/fold_planner.py` | the app (Newton ViewerGL and ImGui) |
 | `foldbbox/fold_plan.py` | plan format, runner and command line: `python foldbbox/fold_plan.py plans/reference-video.json` |
+| `foldbbox/cloth_sim.py` | the live cloth behind *Turn into cloth* (Warp) |
 | `foldbbox/fold_warp.py`, `fold_line.py`, `cloth_settle.py` | fold engines |
 | `foldbbox/view_fold.py` | the earlier engineering viewer |
 | `foldbbox/test_*.py` | tests; run each file with Python |

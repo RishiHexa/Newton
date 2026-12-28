@@ -30,6 +30,7 @@ import warp as wp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import cloth_sim  # noqa: E402
 import fold_plan as fp  # noqa: E402
 from fold_line import flip_side_counts, line_frame  # noqa: E402
 from view_fold import _clip_halfplane, _clip_line_to_rect, box_edges, grid_indices, vertex_normals  # noqa: E402
@@ -59,11 +60,13 @@ def rgb(h: str):
     return tuple(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5))
 
 
-def rounded(P, flat, m: int = 4):
+def rounded(P, flat, m: int = 4, where: list | None = None):
     """Draw folds as true curves: the engine stores a bend as a few points, one per cloth cell. Adds m - 1 points
-    between grid lines wherever cloth bends, on a curve through the stored points. Display only."""
+    between grid lines wherever cloth bends, on a curve through the stored points. Display only.
+    where: gets the grid position of every row and column of the result."""
     for _ in range(2):                                    # along the first grid axis, swap, then the other
         n = len(P)
+        pos = np.arange(n, dtype=float)
         if n > 2:
             d = np.diff(P, axis=0)
             c = np.linalg.norm(d, axis=2, keepdims=True)
@@ -93,6 +96,9 @@ def rounded(P, flat, m: int = 4):
                 at.append(bend + t)
             o = np.argsort(np.concatenate(at), kind="stable")
             P, flat = np.concatenate(parts)[o], np.concatenate(masks)[o]
+            pos = np.concatenate(at)[o]
+        if where is not None:
+            where.append(pos)
         P, flat = P.swapaxes(0, 1), flat.T
     return P, flat
 
@@ -138,12 +144,17 @@ class Geo:
         if B is not None and len(B):
             self.board, self.board_i, self.board_n = mesh(B, st["board_shape"], board_t,
                                                           None if flat is None else flat[n:])
-        self.ext = np.array(st["bbox_extents_mm"], np.float64) * MM
+        self._box(st["bbox_extents_mm"])
+
+    def _box(self, ext_mm):
+        self.ext = np.array(ext_mm, np.float64) * MM
         x0, x1, y0, y1, h = self.ext
         a, b = box_edges(x0, x1, y0, y1, 0.0, h)
         self.box = wp.array(a, dtype=wp.vec3), wp.array(b, dtype=wp.vec3)
         self.center = np.array([(x0 + x1) / 2, (y0 + y1) / 2, h / 2])
         self.radius = 0.5 * float(np.linalg.norm([x1 - x0, y1 - y0, h]))
+
+    rgb = CLOTH_RGB
 
     def draw(self, v, opacity: float):
         c, r = self.center, 40 * self.radius
@@ -152,7 +163,7 @@ class Geo:
         v.log_mesh("table", wp.array(q, dtype=wp.vec3), wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32),
                    normals=wp.array(np.tile([0, 0, 1], (4, 1)).astype(np.float32), dtype=wp.vec3),
                    color=TABLE_RGB, roughness=1.0, metallic=0.0)
-        v.log_mesh("cloth", self.cloth, self.idx, normals=self.cloth_n, backface_culling=False, color=CLOTH_RGB,
+        v.log_mesh("cloth", self.cloth, self.idx, normals=self.cloth_n, backface_culling=False, color=self.rgb,
                    roughness=0.95, metallic=0.0, opacity=opacity)
         if self.board is None:
             v.log_mesh("board", wp.zeros(3, dtype=wp.vec3), wp.array([0, 1, 2], dtype=wp.int32), hidden=True)
@@ -160,6 +171,80 @@ class Geo:
             v.log_mesh("board", self.board, self.board_i, normals=self.board_n, backface_culling=False,
                        color=BOARD_RGB, roughness=0.8, metallic=0.0)
         v.log_lines("bbox", *self.box, BOX_RGB)
+
+
+class LiveSheet:
+    """Drawing mesh of a sheet that moves with the live cloth: the smooth curves of the exact fold, on the GPU."""
+
+    def __init__(self, P, flat, shape, t: float, dev):
+        shape = tuple(map(int, shape))
+        flat = np.zeros(shape, bool) if flat is None else np.asarray(flat).reshape(shape) == 1
+        where = []
+        Q, _ = rounded(np.asarray(P, np.float64).reshape(*shape, 3), flat, where=where)
+        nx, ny = Q.shape[:2]
+        self.n, self.dim, self.ny, self.half = nx * ny, (nx, ny), shape[1], 0.40 * t * MM     # a little thin, so creased layers do not poke through
+        self.smooth = wp.array(Q.astype(np.float32), dtype=wp.vec3, device=dev)
+        self.ai, self.aj = (wp.array(w.astype(np.float32), dtype=float, device=dev) for w in where)
+        self.mid = wp.zeros((nx, ny), dtype=wp.vec3, device=dev)
+        g = np.arange(self.n).reshape(nx, ny)
+        rim = np.concatenate([g[:, 0], g[-1, 1:], g[-2::-1, -1], g[0, -2:0:-1]])
+        i, j = np.divmod(rim, ny)
+        inner = np.clip(i, 1, nx - 2) * ny + np.clip(j, 1, ny - 2)
+        r = len(rim)
+        a = 2 * self.n + np.arange(r)
+        b = np.roll(a, -1)
+        top = grid_indices(nx, ny)
+        F = np.concatenate([top, top.reshape(-1, 3)[:, ::-1].ravel() + self.n,
+                            np.stack([a, b, b + r, a, b + r, a + r], 1).ravel()]).astype(np.int32)
+        self.rim, self.inner = (wp.array(q.astype(np.int32), dtype=int, device=dev) for q in (rim, inner))
+        self.idx = wp.array(F, dtype=wp.int32, device=dev)
+        self.vert, self.nrm = (wp.zeros(2 * self.n + 2 * r, dtype=wp.vec3, device=dev) for _ in range(2))
+        self.exact = wp.array(np.asarray(P, np.float32), dtype=wp.vec3, device=dev)
+        self.dev = dev
+
+    def update(self, x):
+        wp.launch(cloth_sim.k_mid, self.dim, [x, self.exact, self.ny, self.ai, self.aj, self.smooth, self.mid],
+                  device=self.dev)
+        wp.launch(cloth_sim.k_faces, self.dim, [self.mid, self.half, self.n, self.vert, self.nrm], device=self.dev)
+        wp.launch(cloth_sim.k_rim, len(self.rim), [self.rim, self.inner, self.n, self.vert, self.nrm],
+                  device=self.dev)
+
+
+class LiveGeo(Geo):
+    """The folded sheet as live cloth: advance() once per frame."""
+    rgb = tuple(0.72 * c for c in CLOTH_RGB)        # less bright, so the creases show
+
+    def __init__(self, st: dict, shape, board_t: float, cloth_t: float, res: float):
+        self.sim = s = cloth_sim.ClothSim(st, shape, cloth_t, board_t, res)
+        flat = st.get("flat")
+        f = (None, None) if flat is None else (flat[:s.nc], flat[s.nc:])
+        self.sheet = LiveSheet(st["pos"], f[0], shape, cloth_t, s.dev)
+        self.panel = LiveSheet(st["board_pos"], f[1], s.board_shape, board_t, s.dev) \
+            if s.nb and min(s.board_shape) > 2 else None
+        self.frames, self.board = 0, None
+        self._update()
+
+    def _update(self):
+        s = self.sim
+        self.sheet.update(s.x[:s.nc])
+        self.cloth, self.idx, self.cloth_n = self.sheet.vert, self.sheet.idx, self.sheet.nrm
+        if self.panel:
+            self.panel.update(s.x[s.nc:])
+            self.board, self.board_i, self.board_n = self.panel.vert, self.panel.idx, self.panel.nrm
+        if self.frames % 3 == 0 or s.settled:
+            self._box(s.extents())
+
+    def advance(self):
+        self.frames += 1
+        self.sim.step(2)
+        if self.frames % 10 == 0:
+            self.sim.check()
+        self._update()
+
+    @property
+    def bbox(self):
+        x0, x1, y0, y1, h = self.ext / MM
+        return x1 - x0, y1 - y0, h
 
 
 def top_view(st: dict, res: float):
@@ -285,6 +370,9 @@ class App:
                     self.changed()
                 self.clean_note = (c.message, c.plan is None)
         self._poll_job()
+        if self.live and not self.live.sim.settled:
+            self.live.advance()
+            self.shown, self.redraw = ("live", self.live, self.live.bbox), True
         if self.dialog and self.dialog[1].ready():
             kind, dlg = self.dialog
             self.dialog = None
@@ -418,6 +506,23 @@ class App:
             return
         self.redraw = True
 
+    @property
+    def live(self):
+        """The live cloth, while it is the thing on screen."""
+        return self.shown[1] if self.shown and self.shown[0] == "live" else None
+
+    def start_cloth(self):
+        """Turn the step on screen into soft cloth and let it settle."""
+        p = self.run.params
+        st = self.run.states[self.view_i]
+        try:
+            geo = LiveGeo(st, self.run.shape, p.board_t, float(st["th"][0]), p.res)
+        except (RuntimeError, MemoryError) as ex:       # the graphics card is out of memory
+            print(ex, file=sys.stderr)
+            self.say("Not enough graphics memory for the live cloth. Choose a coarser precision.", True)
+            return
+        self.shown, self.redraw = ("live", geo, geo.bbox), True
+
     # ---------------------------------------------------------------- 3D scene
     def draw_scene(self):
         if not self.redraw or self.run is None or not self.run.states:
@@ -522,7 +627,11 @@ class App:
         else:
             sub, col = f"Finished: {self.size(self.run.bbox)}", ORANGE
         if self.shown:
-            head, sub, col = f"Finished, {fp.MODEL_NAMES[self.shown[0]]}", self.size(self.shown[2]), ORANGE
+            head, sub, col = f"Finished, {fp.MODEL_NAMES.get(self.shown[0])}", self.size(self.shown[2]), ORANGE
+        if self.live:
+            done = self.live.sim.settled
+            head = "Soft cloth, settled" if done else "Soft cloth, settling"
+            sub = f"{'Settled' if done else 'Now'}: {self.size(self.shown[2])}"
         x, room = p.x + bw + 14 * s, w - 2 * (bw + 14 * s)
         o = ig.get_window_pos()
         dl = ig.get_window_draw_list()
@@ -798,7 +907,7 @@ class App:
                   F.horizontal_scrollbar)
             panel("stepper", left + s, H - strip - bar, W - left - right - 2 * s, bar, self.ui_stepper, (12, 10),
                   F.no_scrollbar)
-            panel("views", left + 14 * s, top + 14 * s, 410 * s, 40 * s, self.ui_views, (0, 0),
+            panel("views", left + 14 * s, top + 14 * s, min(620 * s, W - left - right - 28 * s), 40 * s, self.ui_views, (0, 0),
                   F.no_background | F.no_scrollbar)
         if not io.want_text_input:
             for chord, act in ((ig.Key.z, lambda: self.step_history(self.undo, self.redo)),
@@ -1188,6 +1297,9 @@ class App:
                 self.clean = fp.CleanFold(self.plan, self.fmt)
             if self.clean_note[0]:
                 self.text(self.clean_note[0], RED if self.clean_note[1] else INK, size=14)
+            if self.live and self.live.sim.settled and self.view_i == len(self.run.states) - 1:
+                self.text(f"As soft cloth: {self.size(self.shown[2])}. The creases are random, so use the size above.",
+                          INK, size=14)
             now = self.which_run()
             note = fp.RUNS[now][3] if now is not None else ""
             if note:
@@ -1363,6 +1475,16 @@ class App:
         ig.same_line(0, 10 * s)
         if self.button("Solid cloth" if self.see else "See through", tip="Show the board inside the packet"):
             self.see, self.redraw = not self.see, True
+        ig.same_line(0, 10 * s)
+        if self.live:
+            if self.button("Exact fold", tip="Show the exact fold again"):
+                self.shown, self.redraw = None, True
+            ig.same_line(0, 6 * s)
+            if self.button("Again", tip="Loosen the cloth and let it settle once more"):
+                self.start_cloth()
+        elif self.button("Turn into cloth", True, enabled=not self.busy() and bool(self.run.states),
+                         tip="Make this fold soft cloth, loosen it and watch it settle"):
+            self.start_cloth()
 
     def ui_strip(self):
         """Every state in order: flat sheet, board, each fold. Click one to look at it."""
@@ -1374,7 +1496,7 @@ class App:
             p = ig.get_cursor_screen_pos()
             if ig.invisible_button(f"##st{i}", (w, h)):
                 self.go(i)
-            on = i == self.view_i and not self.shown
+            on = i == self.view_i and (not self.shown or self.live is not None)
             hov = ig.is_item_hovered()
             dl = ig.get_window_draw_list()
             dl.add_rect_filled(p, (p.x + w, p.y + h), self.c(ACTION if on else TINT if hov else FIELD), 4 * s)
@@ -1426,7 +1548,8 @@ def main(argv=None) -> int:
         print(ex, file=sys.stderr)
         return 2
     import newton.viewer as nv
-    viewer = nv.ViewerGL(width=a.width, height=a.height, vsync=True)
+    viewer = nv.ViewerGL(width=a.width, height=a.height, vsync=True,
+                         enable_cuda_interop=nv.ViewerGL.CudaInterop.ALL)     # the live cloth stays on the GPU
     app = App(viewer, fp.normalise(plan), a.plan)
     app.setup_ui()
     if a.screenshot:

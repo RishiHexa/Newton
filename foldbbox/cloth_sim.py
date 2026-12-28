@@ -1,0 +1,326 @@
+"""Live cloth: takes a folded packet as drawn by the exact fold, loosens it and lets it settle as soft cloth.
+
+A small Warp solver made for a stack of layers, fast enough to watch (Newton VBD needs about half a second per step
+on such a packet, see cloth_settle.py). Every substep:
+  1. gravity against air drag, which sets how fast the layers sink;
+  2. cloth elasticity: a point follows its four neighbours, around a rest shape = the fold + light creases;
+  3. the board's panels are kept rigid;
+  4. contact: in every column the layers keep their order and thickness. The weight above flattens a layer,
+     the table and the layers below carry it.
+Points shift sideways by a millimetre or so only, so who lies on whom is worked out once, at the start.
+The creases are random, not predicted: they show how cloth looks, the exact fold gives the size.
+"""
+from __future__ import annotations
+
+import numpy as np
+import warp as wp
+
+GRAVITY = 9810.0            # mm/s^2
+DT = 1.0 / 240.0
+SINK = 22.0                 # mm/s: speed at which a loose layer sinks while the air escapes
+LOOSE = 0.45                # extra height at the start, as a share of the packet's height
+CREASE = 1.6                # mm: height of the creases in the top layer
+BURIED = 0.6                # share of the creases left per layer lying on top: the weight irons them out
+DRIFT = 0.7                 # mm: sideways unevenness of the layers
+YIELD = 0.25                # how hard a creased layer resists, in layers of weight on top of it
+ELASTIC = 0.45              # share of the neighbours' movement taken over per pass
+PASSES = 14
+STILL = 0.25                # mm/s: settled once 99.9 % of points move slower than this
+
+
+@wp.kernel
+def k_predict(x: wp.array(dtype=wp.vec3), v: wp.array(dtype=wp.vec3), x0: wp.array(dtype=wp.vec3),
+              dt: float, keep: float):
+    t = wp.tid()
+    x0[t] = x[t]
+    u = (v[t] + wp.vec3(0.0, 0.0, -GRAVITY * dt)) * keep
+    x[t] = x[t] + u * dt
+
+
+@wp.kernel
+def k_elastic(x: wp.array(dtype=wp.vec3), rest: wp.array(dtype=wp.vec3), out: wp.array(dtype=wp.vec3),
+              nx: int, ny: int, k: float):
+    i, j = wp.tid()
+    t = i * ny + j
+    u = x[t] - rest[t]
+    s = wp.vec3(0.0, 0.0, 0.0)
+    n = 0.0
+    if i > 0:
+        s += x[t - ny] - rest[t - ny]
+        n += 1.0
+    if i < nx - 1:
+        s += x[t + ny] - rest[t + ny]
+        n += 1.0
+    if j > 0:
+        s += x[t - 1] - rest[t - 1]
+        n += 1.0
+    if j < ny - 1:
+        s += x[t + 1] - rest[t + 1]
+        n += 1.0
+    out[t] = x[t] + (s / wp.max(n, 1.0) - u) * k
+
+
+@wp.kernel
+def k_copy(a: wp.array(dtype=wp.vec3), b: wp.array(dtype=wp.vec3)):
+    t = wp.tid()
+    b[t] = a[t]
+
+
+@wp.kernel
+def k_panel_sum(x: wp.array(dtype=wp.vec3), rest: wp.array(dtype=wp.vec3), ids: wp.array(dtype=int),
+                panel: wp.array(dtype=int), mid: wp.array(dtype=wp.vec2), s: wp.array(dtype=wp.vec3)):
+    q = wp.tid()
+    t = ids[q]
+    p = panel[q]
+    d = x[t][2] - rest[t][2]
+    wp.atomic_add(s, p, wp.vec3(d, d * (rest[t][0] - mid[p][0]), d * (rest[t][1] - mid[p][1])))
+
+
+@wp.kernel
+def k_panel_set(x: wp.array(dtype=wp.vec3), rest: wp.array(dtype=wp.vec3), ids: wp.array(dtype=int),
+                panel: wp.array(dtype=int), mid: wp.array(dtype=wp.vec2), inv: wp.array(dtype=wp.mat33),
+                s: wp.array(dtype=wp.vec3)):
+    q = wp.tid()
+    t = ids[q]
+    p = panel[q]
+    f = inv[p] * s[p]                   # best-fitting plate: its shift and two tilts
+    x[t] = wp.vec3(rest[t][0], rest[t][1],
+                   rest[t][2] + f[0] + f[1] * (rest[t][0] - mid[p][0]) + f[2] * (rest[t][1] - mid[p][1]))
+
+
+@wp.kernel
+def k_columns(x: wp.array(dtype=wp.vec3), order: wp.array(dtype=int), start: wp.array(dtype=int),
+              gap: wp.array(dtype=float), hold: wp.array(dtype=float)):
+    c = wp.tid()
+    a = start[c]
+    b = start[c + 1]
+    for r in range(b - 1 - a):          # from the top: the layers above press this one flat
+        q = b - 2 - r
+        t = order[q]
+        over = x[t][2] + gap[q + 1] - x[order[q + 1]][2]
+        if over > 0.0:
+            above = float(b - 1 - q)
+            x[t] = x[t] - wp.vec3(0.0, 0.0, over * hold[q] * above / (above + YIELD))
+    low = float(0.0)
+    for q in range(a, b):               # from the table: nothing sinks into what is under it
+        t = order[q]
+        low = low + gap[q]
+        if x[t][2] < low:
+            x[t] = wp.vec3(x[t][0], x[t][1], low)
+        low = x[t][2]
+
+
+@wp.kernel
+def k_ends(x: wp.array(dtype=wp.vec3), nc: int, ends: wp.array(dtype=float)):
+    """Lowest x, y, z, then highest x, y and highest z of the cloth and of the board."""
+    t = wp.tid()
+    p = x[t]
+    for k in range(3):
+        wp.atomic_min(ends, k, p[k])
+    wp.atomic_max(ends, 3, p[0])
+    wp.atomic_max(ends, 4, p[1])
+    if t < nc:
+        wp.atomic_max(ends, 5, p[2])
+    else:
+        wp.atomic_max(ends, 6, p[2])
+
+
+@wp.kernel
+def k_mid(x: wp.array(dtype=wp.vec3), exact: wp.array(dtype=wp.vec3), ny: int, ai: wp.array(dtype=float),
+          aj: wp.array(dtype=float), smooth: wp.array2d(dtype=wp.vec3), out: wp.array2d(dtype=wp.vec3)):
+    """The smooth drawing surface of the exact fold, moved by the movement of the simulated points (metres)."""
+    a, b = wp.tid()
+    i, j = int(ai[a]), int(aj[b])
+    u, v = ai[a] - float(i), aj[b] - float(j)
+    t = i * ny + j
+    ti = t
+    if u > 0.0:
+        ti = t + ny
+    dj = 0
+    if v > 0.0:
+        dj = 1
+    d = (x[t] - exact[t]) * ((1.0 - u) * (1.0 - v)) + (x[ti] - exact[ti]) * (u * (1.0 - v))
+    d += (x[t + dj] - exact[t + dj]) * ((1.0 - u) * v) + (x[ti + dj] - exact[ti + dj]) * (u * v)
+    out[a, b] = (smooth[a, b] + d) * 0.001
+
+
+@wp.kernel
+def k_faces(m: wp.array2d(dtype=wp.vec3), half: float, n: int, vert: wp.array(dtype=wp.vec3),
+            nrm: wp.array(dtype=wp.vec3)):
+    """Top and underside of the sheet around its middle surface."""
+    a, b = wp.tid()
+    na, nb = m.shape[0], m.shape[1]
+    da = m[wp.min(a + 1, na - 1), b] - m[wp.max(a - 1, 0), b]
+    db = m[a, wp.min(b + 1, nb - 1)] - m[a, wp.max(b - 1, 0)]
+    w = wp.normalize(wp.cross(da, db))
+    t = a * nb + b
+    vert[t] = m[a, b] + w * half
+    vert[n + t] = m[a, b] - w * half
+    nrm[t] = w
+    nrm[n + t] = -w
+
+
+@wp.kernel
+def k_rim(rim: wp.array(dtype=int), inner: wp.array(dtype=int), n: int, vert: wp.array(dtype=wp.vec3),
+          nrm: wp.array(dtype=wp.vec3)):
+    """The cut edge, with its own points so it is shaded as a crisp face."""
+    q = wp.tid()
+    r = rim.shape[0]
+    a, b = rim[q], inner[q]
+    vert[2 * n + q] = vert[a]
+    vert[2 * n + r + q] = vert[n + a]
+    w = wp.normalize(vert[a] + vert[n + a] - vert[b] - vert[n + b])
+    nrm[2 * n + q] = w
+    nrm[2 * n + r + q] = w
+
+
+@wp.kernel
+def k_velocity(x: wp.array(dtype=wp.vec3), x0: wp.array(dtype=wp.vec3), v: wp.array(dtype=wp.vec3), dt: float,
+               side: float, vmax: float):
+    t = wp.tid()
+    u = (x[t] - x0[t]) / dt
+    u = wp.vec3(u[0] * side, u[1] * side, u[2])
+    n = wp.length(u)
+    if n > vmax:
+        u = u * (vmax / n)
+    v[t] = u
+
+
+def _waves(i: np.ndarray, j: np.ndarray, rng, count: int, lo: float, hi: float) -> np.ndarray:
+    """A smooth random field at the places i, j (mm), about -1..1: `count` waves, lo..hi mm long, in all directions."""
+    f = np.zeros(np.broadcast(i, j).shape)
+    for _ in range(count):
+        a, k = rng.uniform(0, np.pi), 2 * np.pi / np.exp(rng.uniform(np.log(lo), np.log(hi)))
+        bend = 0.8 * np.sin((i * np.sin(a) - j * np.cos(a)) * k * 0.23 + rng.uniform(0, 6.28))
+        f += np.sin((i * np.cos(a) + j * np.sin(a)) * k + bend + rng.uniform(0, 6.28))
+    return f / np.sqrt(0.5 * count) / 1.6
+
+
+class ClothSim:
+    """state: a fold state (pos, board_pos, flat, ...). Call step() once per frame until `settled`."""
+
+    def __init__(self, state: dict, shape, cloth_t: float, board_t: float, res: float, device=None, seed: int = 3):
+        self.dev = wp.get_device(device)
+        self.shape = nx, ny = tuple(map(int, shape))
+        self.cloth_t, self.board_t, self.res = cloth_t, board_t, res
+        P = np.asarray(state["pos"], np.float64)
+        B = state.get("board_pos")
+        B = np.zeros((0, 3)) if B is None else np.asarray(B, np.float64)
+        self.nc, self.nb = len(P), len(B)
+        self.board_shape = tuple(map(int, state["board_shape"])) if self.nb else (0, 0)
+        X = np.concatenate([P, B])
+        self.exact = X.copy()
+        n = len(X)
+        th = np.r_[np.full(self.nc, cloth_t), np.full(self.nb, board_t)]
+
+        # columns: who lies on whom, and how close two neighbours may come (never less than in the exact fold)
+        c = np.floor((X[:, :2] - X[:, :2].min(0)) / res + 1e-4).astype(np.int64)
+        key = c[:, 0] * (c[:, 1].max() + 1) + c[:, 1]
+        order = np.lexsort((X[:, 2], key))
+        k, z = key[order], X[order, 2]
+        first = np.r_[True, k[1:] != k[:-1]]
+        half = 0.5 * th[order]
+        gap = np.where(first, half, half + np.r_[0.0, half[:-1]])
+        gap = np.minimum(gap, np.maximum(np.where(first, z, z - np.r_[0.0, z[:-1]]), 0.0))
+        start = np.r_[np.flatnonzero(first), n]
+        hold = np.where(order < self.nc, 1.0, 0.0)          # the board is not pressed out of shape
+
+        rng = np.random.default_rng(seed)
+        rest = X.copy()
+        end = np.repeat(start[1:], np.diff(start))
+        over = np.empty(n)
+        over[order] = end - 1 - np.arange(n)                # how many layers lie on top of a point
+        w = (BURIED ** over[:self.nc]).reshape(nx, ny)
+        for _ in range(3):                                  # fades in smoothly where the sheet goes under
+            for ax in (0, 1):
+                q = np.pad(w, [(2, 2) if k == ax else (0, 0) for k in (0, 1)], mode="edge")
+                w = sum(np.take(q, np.arange(w.shape[ax]) + k, axis=ax) for k in range(5)) / 5
+        i, j = np.arange(nx)[:, None] * res, np.arange(ny)[None, :] * res
+        rest[:self.nc, 2] += (CREASE * w * _waves(i, j, rng, 14, 45, 130)).ravel()
+        for a in (0, 1):                                    # the same for all layers, so none crosses another
+            rest[:self.nc, a] += DRIFT * _waves(X[:self.nc, 0], X[:self.nc, 1], rng, 6, 90, 300)
+        x = rest.copy()
+        x[:, 2] = X[:, 2] * (1 + LOOSE) + (rest[:, 2] - X[:, 2])
+        x[self.nc:, :2] = X[self.nc:, :2]
+
+        def vec(a):
+            return wp.array(np.asarray(a, np.float32), dtype=wp.vec3, device=self.dev)
+        self.x, self.rest, self.v = vec(x), vec(rest), wp.zeros(n, dtype=wp.vec3, device=self.dev)
+        self._ends = wp.zeros(7, dtype=float, device=self.dev)
+        self.x0, self.tmp = wp.zeros_like(self.x), wp.zeros_like(self.x)
+        self.order = wp.array(order.astype(np.int32), dtype=int, device=self.dev)
+        self.start = wp.array(start.astype(np.int32), dtype=int, device=self.dev)
+        self.gap = wp.array(gap.astype(np.float32), dtype=float, device=self.dev)
+        self.hold = wp.array(hold.astype(np.float32), dtype=float, device=self.dev)
+        self._panels(state, X)
+        self.time, self.settled, self.speed = 0.0, False, float("nan")
+
+    def _panels(self, state, X):
+        """The board's flat parts: each one moves as a rigid plate."""
+        self.np_ = 0
+        if not self.nb:
+            return
+        flat = state.get("flat")
+        flat = np.ones(self.nb, bool) if flat is None else np.asarray(flat)[self.nc:] == 1
+        ids = self.nc + np.flatnonzero(flat)
+        if not len(ids):
+            return
+        level, panel = np.unique(np.round(X[ids, 2], 1), return_inverse=True)
+        self.np_ = len(level)
+        mid = np.stack([[X[ids[panel == p], a].mean() for a in (0, 1)] for p in range(self.np_)])
+        inv = []
+        for p in range(self.np_):
+            q = X[ids[panel == p], :2] - mid[p]
+            A = np.c_[np.ones(len(q)), q]
+            wide = np.ptp(q, axis=0) > 4 * self.res         # a narrow strip cannot tell its tilt
+            A[:, 1:] *= wide
+            inv.append(np.linalg.pinv(A.T @ A, rcond=1e-9))
+        self.p_ids = wp.array(ids.astype(np.int32), dtype=int, device=self.dev)
+        self.p_id = wp.array(panel.astype(np.int32), dtype=int, device=self.dev)
+        self.p_mid = wp.array(mid.astype(np.float32), dtype=wp.vec2, device=self.dev)
+        self.p_inv = wp.array(np.array(inv, np.float32), dtype=wp.mat33, device=self.dev)
+        self.p_sum = wp.zeros(self.np_, dtype=wp.vec3, device=self.dev)
+
+    def _elastic(self, base: int, n: int, shape, k: float, passes: int):
+        a, b, r = self.x[base:base + n], self.tmp[base:base + n], self.rest[base:base + n]
+        for _ in range(passes):
+            wp.launch(k_elastic, shape, [a, r, b, shape[0], shape[1], k], device=self.dev)
+            a, b = b, a
+        if passes % 2:
+            wp.copy(b, a)
+
+    def step(self, substeps: int = 4):
+        if self.settled:
+            return
+        keep = SINK / (SINK + GRAVITY * DT)
+        n = self.nc + self.nb
+        for _ in range(substeps):
+            wp.launch(k_predict, n, [self.x, self.v, self.x0, DT, keep], device=self.dev)
+            self._elastic(0, self.nc, self.shape, ELASTIC, PASSES)
+            if self.nb:
+                self._elastic(self.nc, self.nb, self.board_shape, 0.9, 4)
+            if self.np_:
+                self.p_sum.zero_()
+                wp.launch(k_panel_sum, len(self.p_ids), [self.x, self.rest, self.p_ids, self.p_id, self.p_mid,
+                                                         self.p_sum], device=self.dev)
+                wp.launch(k_panel_set, len(self.p_ids), [self.x, self.rest, self.p_ids, self.p_id, self.p_mid,
+                                                         self.p_inv, self.p_sum], device=self.dev)
+            wp.launch(k_columns, len(self.start) - 1, [self.x, self.order, self.start, self.gap, self.hold],
+                      device=self.dev)
+            wp.launch(k_velocity, n, [self.x, self.x0, self.v, DT, 0.6, 400.0], device=self.dev)
+            self.time += DT
+
+    def check(self) -> bool:
+        """Reads the speed back (a few ms). True once the cloth has come to rest, or after 12 s of cloth time."""
+        v = np.linalg.norm(self.v.numpy(), axis=1)
+        self.speed = float(np.percentile(v, 99.9))
+        self.settled = self.time > 0.5 and (self.speed < STILL or self.time > 12.0)
+        return self.settled
+
+    def extents(self) -> list[float]:
+        """[x0, x1, y0, y1, height] in mm, cloth and board thickness included."""
+        e = 0.5 * self.cloth_t
+        self._ends.assign(np.array([1e9] * 3 + [-1e9] * 4, np.float32))
+        wp.launch(k_ends, len(self.x), [self.x, self.nc, self._ends], device=self.dev)
+        x0, y0, _, x1, y1, z, zb = map(float, self._ends.numpy())
+        return [x0 - e, x1 + e, y0 - e, y1 + e, max(z + e, zb + 0.5 * self.board_t)]

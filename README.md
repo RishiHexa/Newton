@@ -8,8 +8,14 @@ The first start on a computer compiles the fold engine, which can take up to a m
 
 ## Using it
 
-The app opens on the reference video fold with a 224 x 400 mm board at the front left corner, which folds flat.
-*Reset* returns to it. A board position is kept as the distance from the cloth's left and front edges, or centred.
+The app opens on *Best case*: a 224 x 400 mm board at the front left corner, which folds level everywhere.
+The three buttons at the top left load a ready-made run:
+
+- **Best case:** as above.
+- **Centred:** a longer board, 224 x 488 mm, in the middle of the cloth. Also level everywhere.
+- **Real run:** the hand fold in the reference video, in its order. Its sizes are estimates from the footage.
+
+*Reset* returns to the run you chose last. A board position is kept as the distance from the cloth's left and front edges, or centred.
 
 1. **Sheet:** pick a standard size or type width, length and cloth thickness.
 2. **Board:** type its size and its distance from the left and front edges. Or select *Place the board* in the

@@ -188,6 +188,7 @@ def top_view(st: dict, res: float):
 
 class App:
     def __init__(self, viewer, plan: dict, path: str | None = None):
+        self.run_i, self.run_key = 0, ("", None)      # ready-made run chosen last; cache for which_run()
         self.v, self.path = viewer, path
         self.unit = "mm"
         self.undo, self.redo = [], []
@@ -837,8 +838,8 @@ class App:
         if self.button("Redo", enabled=bool(self.redo), tip="Ctrl+Y"):
             self.step_history(self.redo, self.undo)
         ig.same_line()
-        if self.button("Reset", tip="Back to the starting sheet, board, position and sequence. Undo brings yours back."):
-            self.set_plan(fp.normalise(fp.start_plan()), None)
+        if self.button("Reset", tip="Back to the ready-made run you chose last. Undo brings your changes back."):
+            self.set_plan(fp.normalise(fp.RUNS[self.run_i][1]()), None)
         text, t0, bad = self.toast
         if text and time.time() - t0 < (12 if bad else 6):
             ig.same_line(0, 18 * s)
@@ -857,8 +858,25 @@ class App:
             self.export()
 
     # ---------------------------------------------------------------- left: sheet, board, sequence
+    def which_run(self):
+        k = json.dumps(self.plan)
+        if self.run_key[0] != k:
+            self.run_key = k, fp.run_of(self.plan)
+        return self.run_key[1]
+
     def ui_inputs(self):
-        ig, s, P = self.ig, self.s, self.plan
+        ig, s = self.ig, self.s
+        self.heading("Ready-made runs")
+        now = self.which_run()
+        w = (ig.get_content_region_avail().x - 2 * ig.get_style().item_spacing.x) / 3
+        for i, (name, make, tip, _) in enumerate(fp.RUNS):
+            if i:
+                ig.same_line()
+            if self.button(name, i == now, w=w, tip=tip) and i != now:
+                self.run_i = i
+                self.set_plan(fp.normalise(make()), None)
+        P = self.plan
+        ig.dummy((0, 4 * s))
         self.heading("Sheet")
         cur = next((n for n, w, l_ in SHEETS if (P["sheet"]["w"], P["sheet"]["l"]) == (w, l_)), "Custom size")
         ig.set_next_item_width(-1)
@@ -1170,13 +1188,17 @@ class App:
                 self.clean = fp.CleanFold(self.plan, self.fmt)
             if self.clean_note[0]:
                 self.text(self.clean_note[0], RED if self.clean_note[1] else INK, size=14)
+            now = self.which_run()
+            note = fp.RUNS[now][3] if now is not None else ""
+            if note:
+                self.text(note, INK, size=14)
             for what, v, g in fp.rounding_notes(self.plan):
                 self.text(f"Folded with {what} {self.fmt(g)} instead of {self.fmt(v)}. "
                           "A finer precision avoids this.", MUTED, size=14)
             if r.packet.eased:
                 self.text(f"Up to {self.fmt(max(map(abs, r.packet.eased)))} of cloth is eased into or out of a fold, "
                           "so the last flap ends at the edge.", MUTED, size=14)
-            if r.packet.free is None and r.packet.press and r.packet.has_board:
+            if r.packet.free is None and r.packet.press and r.packet.has_board and not note:
                 if getattr(r, "slope", None) is None:
                     r.slope = max(fp.uneven(r))
                 if r.slope > 0:

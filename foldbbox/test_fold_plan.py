@@ -237,6 +237,25 @@ def test_newton_comes_to_rest_near_the_exact_height():
     assert abs(rows["settle"]["bbox"][2] - rows["cad"]["bbox"][2]) < 0.6, rows
 
 
+def test_ready_made_runs():
+    size = {}
+    for i, (name, make, _, _) in enumerate(fp.RUNS):
+        r = fp.PlanRun(fp.normalise(make())).finish()
+        assert r.ok and fp.run_of(make()) == i, (name, r.error)
+        size[name] = [round(v, 1) for v in r.bbox]
+        print("   ", name, size[name], fp.uneven(r))
+        if name != "Real run":
+            assert max(fp.uneven(r)) == 0, name
+        else:       # the ranges measured in the video, and its three end folds
+            assert all(a <= v <= b for v, (a, b) in zip(r.bbox, ((210, 270), (240, 320), (35, 55)))), r.bbox
+            assert sum(s["rec"] is not None and s["step"] > 3 for s in r.states) == 3
+    q = fp.start_plan()
+    q["name"] = "renamed"
+    assert fp.run_of(q) == 0
+    q["board"]["t"] = 3.0
+    assert fp.run_of(q) is None
+
+
 def test_every_template_folds():
     for name, steps in fp.TEMPLATES.items():
         r = fp.PlanRun(dict(fp.default_plan(), steps=copy.deepcopy(steps))).finish()

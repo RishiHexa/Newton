@@ -73,11 +73,56 @@ def default_plan() -> dict:
 def start_plan() -> dict:
     """What the app opens with: the reference video fold, with a board that suits the cloth (no part-layers)."""
     d = default_plan()
-    d["name"] = "Reference video, clean fold"
+    d["name"] = "Best case"
     d["sheet"]["w"] = 2286.0          # 90 in exactly
     d["board"].update(w=224.0, l=400.0, left=0.0, front=0.0)
     d["cloth"]["res"] = 4.0           # on this grid the last flap ends exactly at the packet's edge
     return d
+
+
+def centred_plan() -> dict:
+    """A longer board (more than 2:1) in the middle of the cloth. This size also folds level everywhere."""
+    d = start_plan()
+    d["name"] = "Centred long board"
+    d["board"].update(l=488.0, left=None, front=None)
+    return d
+
+
+def video_plan() -> dict:
+    """The hand fold in the reference video, in its order. Sizes are estimates read from the footage
+    (video_estimates.json); layer looseness 1.2 is set so the height matches the hand-folded packet."""
+    d = default_plan()
+    d["name"] = "Real run from the video"
+    d["sheet"].update(w=2540.0, l=2286.0)
+    d["board"].update(front=0.0)
+    d["cloth"]["loft"] = 1.2
+    d["steps"] = [{"kind": "half", "side": "back"}, {"kind": "half", "side": "right"},      # folded before it starts
+                  {"kind": "board"}, {"kind": "wrap", "axis": "x", "method": "fold"},       # 4 s and 14 s
+                  {"kind": "roll", "side": "back"},                                         # 33 s: board end goes over
+                  {"kind": "flap", "side": "back", "depth": 140.0},                         # 39 s: other end comes back
+                  {"kind": "half", "side": "front"}]                                        # 42 s: closed like a book
+    return d
+
+
+# ready-made runs: button, plan, tooltip, note under the result
+RUNS = [
+    ("Best case", start_plan, "Board size and position that fold level everywhere", ""),
+    ("Centred", centred_plan, "A longer board, 224 x 488 mm, in the middle of the cloth", ""),
+    ("Real run", video_plan, "The hand fold in the reference video, step by step",
+     "Measured in the video: about 240 x 275 x 45 mm (width 210-270, length 240-320, height 35-55). "
+     "Sheet and board sizes are estimates from the footage, and layer looseness is set to match the height."),
+]
+
+
+def run_of(plan: dict) -> int | None:
+    """Which ready-made run this plan is, whatever its name. None = changed by the user."""
+    def key(p):
+        return json.dumps({k: v for k, v in normalise(p).items() if k != "name"}, sort_keys=True)
+    try:
+        k = key(plan)
+    except PlanError:
+        return None
+    return next((i for i, r in enumerate(RUNS) if key(r[1]()) == k), None)
 
 
 TEMPLATES = {

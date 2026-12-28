@@ -9,8 +9,10 @@
     "w": 225.0,
     "l": 400.0,
     "t": 2.0,
-    "dx": -457.5,
-    "dy": -1070.0,
+    "dx": 0.0,
+    "dy": 0.0,
+    "left": 0.0,
+    "front": 0.0,
     "turned": false,
     "foldable": true
   },
@@ -26,8 +28,7 @@
   "steps": [
     {
       "kind": "half",
-      "side": "right",
-      "times": 1
+      "side": "right"
     },
     {
       "kind": "board"
@@ -44,8 +45,7 @@
     },
     {
       "kind": "half",
-      "side": "back",
-      "times": 1
+      "side": "back"
     }
   ],
   "format": "fold-plan",

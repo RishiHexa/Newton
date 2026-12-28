@@ -8,6 +8,9 @@ The first start on a computer compiles the fold engine, which can take up to a m
 
 ## Using it
 
+The app opens on the reference video fold with a 225 x 400 mm board at the front left corner, which folds flat.
+*Reset* returns to it. A board position is kept as the distance from the cloth's left and front edges, or centred.
+
 1. **Sheet:** pick a standard size or type width, length and cloth thickness.
 2. **Board:** type its size and its distance from the left and front edges. Or select *Place the board* in the
    sequence and drag the board on the top view.

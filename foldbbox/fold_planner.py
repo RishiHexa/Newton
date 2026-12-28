@@ -787,6 +787,9 @@ class App:
         ig.same_line()
         if self.button("Redo", enabled=bool(self.redo), tip="Ctrl+Y"):
             self.step_history(self.redo, self.undo)
+        ig.same_line()
+        if self.button("Reset", tip="Back to the starting sheet, board, position and sequence. Undo brings yours back."):
+            self.set_plan(fp.normalise(fp.start_plan()), None)
         text, t0, bad = self.toast
         if text and time.time() - t0 < (12 if bad else 6):
             ig.same_line(0, 18 * s)
@@ -837,30 +840,36 @@ class App:
     def ui_board_place(self):
         """Board position as the distance from the cloth's left and front edges (kept as an offset from centre)."""
         ig, b = self.ig, self.plan["board"]
-        i = next((i for i, st in enumerate(self.run.states) if st.get("board_pos") is not None), None) if self.run else None
-        if i is None:
-            self.dims(b, [("dx", "Right of centre"), ("dy", "Behind centre")])
-        else:
-            x0, x1, y0, y1, _ = self.run.states[i - 1]["bbox_extents_mm"]
-            bw, bl = fp.board_size(self.plan)
-            base = {"x": (x1 - x0 - bw) / 2, "y": (y1 - y0 - bl) / 2}
-            pos = {"x": base["x"] + b["dx"], "y": base["y"] + b["dy"]}
-            w = (ig.get_content_region_avail().x - 2 * ig.get_style().item_spacing.x) / 3
-            k, dec = UNITS[self.unit]
-            for i, (ax, d, label) in enumerate((("x", "dx", "From left edge"), ("y", "dy", "From front edge"))):
-                self.column(i, w)
-                self.text(label, MUTED, size=14, wrap=False)
-                v = self.number(f"place{ax}", pos[ax], self.unit, k, dec, w)
-                self.column_end()
-                if v != pos[ax]:
-                    b[d] = round(v - base[ax], 3)
-                    self.changed()
-            self.column(2, w)
-            self.text(" ", size=14)
-            if self.button("Centre", enabled=bool(b["dx"] or b["dy"]), w=w):
-                b["dx"] = b["dy"] = 0.0
-                self.changed()
+        at = next((i for i, q in enumerate(self.plan["steps"]) if q["kind"] == "board"), None)
+        k = self.state_of(at - 1) if at is not None and self.run and self.run.states else None
+        if k is None:
+            self.text("Add 'Place the board' to the sequence to position it.", MUTED, size=14)
+            return
+        x0, x1, y0, y1, _ = self.run.states[k]["bbox_extents_mm"]      # the cloth just before the board
+        pos = self.board_pos((x1 - x0, y1 - y0))
+        w = (ig.get_content_region_avail().x - 2 * ig.get_style().item_spacing.x) / 3
+        u, dec = UNITS[self.unit]
+        for i, (key, label) in enumerate((("left", "From left edge"), ("front", "From front edge"))):
+            self.column(i, w)
+            self.text(label, MUTED, size=14, wrap=False)
+            v = self.number(f"place{key}", pos[i], self.unit, u, dec, w)
             self.column_end()
+            if v != pos[i]:
+                b[key], b[("dx", "dy")[i]] = round(v, 3), 0.0
+                self.changed()
+        self.column(2, w)
+        self.text(" ", size=14)
+        if self.button("Centre", enabled=any((b["dx"], b["dy"], b["left"] is not None, b["front"] is not None)), w=w,
+                       tip="Keep the board in the middle of the cloth"):
+            b.update(dx=0.0, dy=0.0, left=None, front=None)
+            self.changed()
+        self.column_end()
+
+    def board_pos(self, cloth):
+        """Distance of the board from the left and front edges of a cloth of this size."""
+        b, size = self.plan["board"], fp.board_size(self.plan)
+        return [b[e] if b[e] is not None else (cloth[i] - size[i]) / 2 + b[d]
+                for i, (e, d) in enumerate((("left", "dx"), ("front", "dy")))]
 
     def ui_sequence(self):
         ig, s = self.ig, self.s
@@ -1163,8 +1172,8 @@ class App:
         if ig.is_item_hovered() and live:
             ig.set_mouse_cursor(ig.MouseCursor_.hand)
         if ig.is_item_activated() and live:
-            b = self.plan["board"]
-            self.drag = {"kind": kind, "from": mouse, "step": step, "off": (b["dx"], b["dy"])}
+            e = (r.states[self.view_i - 1] if self.view_i and not failed else cur)["bbox_extents_mm"]
+            self.drag = {"kind": kind, "from": mouse, "step": step, "off": self.board_pos((e[1] - e[0], e[3] - e[2]))}
         d = self.drag
         snap = r.params.res
         if d and d["step"] == step and st:
@@ -1172,11 +1181,12 @@ class App:
                 b = self.plan["board"]
                 bw, bl = fp.board_size(self.plan)
                 e = r.states[self.view_i - 1]["bbox_extents_mm"] if not failed else cur["bbox_extents_mm"]
-                for key, ax, size, lo, hi in (("dx", 0, bw, e[0], e[1]), ("dy", 1, bl, e[2], e[3])):
-                    lim = max(0.0, (hi - lo - size) / 2)
-                    b[key] = float(np.clip(round((d["off"][ax] + mouse[ax] - d["from"][ax]) / snap) * snap, -lim, lim))
-                c0, c1 = (e[0] + e[1]) / 2 + b["dx"], (e[2] + e[3]) / 2 + b["dy"]
-                d["rect"] = (c0 - bw / 2, c0 + bw / 2, c1 - bl / 2, c1 + bl / 2)
+                for ax, (key, size) in enumerate((("left", bw), ("front", bl))):
+                    room = max(0.0, e[2 * ax + 1] - e[2 * ax] - size)
+                    b[key] = float(np.clip(round((d["off"][ax] + mouse[ax] - d["from"][ax]) / snap) * snap, 0.0, room))
+                b["dx"] = b["dy"] = 0.0
+                c0, c1 = e[0] + b["left"], e[2] + b["front"]
+                d["rect"] = (c0, c0 + bw, c1, c1 + bl)
             elif kind == "line":
                 a, q = d["from"], mouse
                 vec = np.subtract(q, a)
@@ -1331,7 +1341,7 @@ def main(argv=None) -> int:
     ap.add_argument("--height", type=int, default=900)
     a = ap.parse_args(argv)
     try:
-        plan = fp.load_plan(a.plan) if a.plan else fp.default_plan()
+        plan = fp.load_plan(a.plan) if a.plan else fp.start_plan()
     except fp.PlanError as ex:
         print(ex, file=sys.stderr)
         return 2

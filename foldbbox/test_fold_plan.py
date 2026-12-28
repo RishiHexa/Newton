@@ -196,6 +196,22 @@ def test_clean_fold_leaves_no_part_layers():
     assert c.plan is None and "angled" in c.message
 
 
+def test_start_plan_is_clean_and_survives_other_sizes():
+    st = fp.normalise(fp.start_plan())
+    r = fp.PlanRun(st).finish()
+    near(r.bbox, (229.5, 221.2, 46.0), 0.1)
+    assert max(fp.uneven(r)) <= 10 and fp.normalise(st) == st
+    for sheet in ((1520, 2280), (2290, 2670), (2740, 2740)):
+        for board in ((225, 400), (300, 420), (180, 300)):
+            q = copy.deepcopy(st)
+            q["sheet"].update(w=float(sheet[0]), l=float(sheet[1]))
+            q["board"].update(w=float(board[0]), l=float(board[1]))
+            r = fp.PlanRun(q, light=True).finish()
+            assert r.ok, (sheet, board, r.error)
+    r = run(["board"], left=100, front=50)
+    near(r.states[-1]["board_pos"].min(0)[:2], (105, 55))       # first cell centre, 10 mm cells
+
+
 def test_every_template_folds():
     for name, steps in fp.TEMPLATES.items():
         r = fp.PlanRun(dict(fp.default_plan(), steps=copy.deepcopy(steps))).finish()

@@ -59,13 +59,23 @@ def default_plan() -> dict:
     return {
         "name": "Reference video",
         "sheet": {"w": 2280.0, "l": 2540.0, "t": 0.35},
-        "board": {"w": 225.0, "l": 420.0, "t": 2.0, "dx": 0.0, "dy": 0.0, "turned": False, "foldable": True},
+        "board": {"w": 225.0, "l": 420.0, "t": 2.0, "dx": 0.0, "dy": 0.0,
+                  "left": None, "front": None,      # distance from the cloth's edges; None = centred (+ dx, dy)
+                  "turned": False, "foldable": True},
         "cloth": {"model": "cad", "loft": 1.0, "bend": 1.0, "press_kpa": 3.0, "loft_free": 2.0, "res": 0.0,
                   "press_flat": True},
         "steps": [{"kind": "half", "side": "right"}, {"kind": "board"},
                   {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "y", "method": "roll"},
                   {"kind": "half", "side": "back"}],
     }
+
+
+def start_plan() -> dict:
+    """What the app opens with: the reference video fold, with a board that suits the cloth (no part-layers)."""
+    d = default_plan()
+    d["name"] = "Reference video, clean fold"
+    d["board"].update(l=400.0, left=0.0, front=0.0)
+    return d
 
 
 TEMPLATES = {
@@ -115,7 +125,7 @@ def normalise(d: dict) -> dict:
         for k, v in base[sec].items():
             if isinstance(v, bool):
                 out[sec][k] = bool(out[sec][k])
-            elif isinstance(v, float):
+            elif isinstance(v, float) or (v is None and out[sec][k] is not None):
                 out[sec][k] = _num(out[sec], k, f"{sec} {k}", -math.inf)
     if out["cloth"]["model"] not in ("cad", "cloth"):
         out["cloth"]["model"] = "cad"
@@ -312,8 +322,13 @@ class Packet:
         b = self.grid.board_rect()
         return b[2 * axis] * self.p.res, b[2 * axis + 1] * self.p.res
 
-    def place_board(self, dx: float, dy: float, bw: float, bl: float, fmt):
+    def place_board(self, dx: float, dy: float, bw: float, bl: float, fmt, left=None, front=None):
         h = self.p.res
+        if left is not None:       # from the cloth's edge: stays put when the sheet or board size changes
+            dx = left + 0.5 * bw - 0.5 * (self.ext(0)[1] - self.ext(0)[0])
+        if front is not None:
+            dy = front + 0.5 * bl - 0.5 * (self.ext(1)[1] - self.ext(1)[0])
+        self.p.board_dx, self.p.board_dy = dx, dy
         names = (("left", "right"), ("front", "back"))
         rect = []
         for axis, sz, off in ((0, bw, dx), (1, bl, dy)):
@@ -594,7 +609,8 @@ class PlanRun:
         for i, s in enumerate(self.plan["steps"]):
             self._step = i
             if s["kind"] == "board":
-                pk.place_board(p.board_dx, p.board_dy, p.board_w, p.board_l, self.fmt)
+                b = self.plan["board"]
+                pk.place_board(b["dx"], b["dy"], p.board_w, p.board_l, self.fmt, b["left"], b["front"])
                 self._push(None)
                 yield
                 continue
@@ -660,7 +676,7 @@ class CleanFold:
         q = copy.deepcopy(self.old)
         b = q["board"]
         b["w"], b["l"] = size[::-1] if b["turned"] else size
-        b["dx"], b["dy"] = (-(self.cloth[k] - round(size[k] / self.res) * self.res) / 2 for k in (0, 1))
+        b.update(dx=0.0, dy=0.0, left=0.0, front=0.0)
         self.tried += 1
         r = PlanRun(q, light=True).finish()
         return (q, uneven(r), float(r.packet.grid.H.numpy().max())) if r.ok else None

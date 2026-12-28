@@ -871,8 +871,8 @@ class App:
                 dl.add_text(self.f_body, 14 * s, (p.x + 6 * s, p.y + 22 * s), self.c(MUTED), hint)
             ig.end_popup()
         ig.push_style_var(ig.StyleVar_.item_spacing, (8 * s, 2 * s))
-        for i in range(len(steps)):
-            if i < len(steps):
+        for i in range(len(self.plan["steps"])):
+            if i < len(self.plan["steps"]):     # a template, a removal or a move can change the list mid-frame
                 self.ui_step(i)
         ig.pop_style_var()
 

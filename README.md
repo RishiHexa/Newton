@@ -1,0 +1,51 @@
+# Fold Planner
+
+Tells you the finished size (width, length, height) of a sheet folded around a board, before anyone folds it.
+
+**Start:** double-click `Fold Planner.bat`, or run `python foldbbox/fold_planner.py`.
+It needs Python with `warp`, `newton`, `imgui-bundle` and `Pillow`, and an NVIDIA GPU is recommended.
+The first start on a computer compiles the fold engine, which can take up to a minute. Start it once before a demo.
+
+## Using it
+
+1. **Sheet:** pick a standard size or type width, length and cloth thickness.
+2. **Board:** type its size and its distance from the left and front edges. Or select *Place the board* in the
+   sequence and drag the board on the top view.
+3. **Fold sequence:** *Add a fold*, then click a step to change it. Drag steps to reorder them, or use Up and Down.
+   *Templates* holds ready-made sequences.
+4. **Finished size** updates after every change. Click any card under the 3D view to see the packet at that point.
+
+| Fold | What it does |
+|---|---|
+| Fold in half | One side over the other. The two ends finish level. |
+| Fold a flap | A set depth, or a share of the current size. Drag its line on the top view. |
+| Fold over the board | Folds what sticks out past one board edge, with an optional gap. |
+| Roll the board | Turns the board over with the cloth around it. |
+| Wrap to board size | Repeats until nothing sticks out, by folding flaps over or by rolling the board. |
+| Fold along a line | Any angle. Draw it on the top view. |
+
+Folds placed before *Place the board* are pre-folds. If a step cannot be done, the plan stops there and says why.
+Untick *Board can be folded* for a rigid board: folds that would bend it are then refused.
+
+Left-drag turns the 3D view, right-drag moves it, the wheel zooms. Blue is the board, orange the bounding box,
+magenta the fold line.
+
+**Export result** writes `exports/<plan>-<time>/`: `result.json`, `steps.csv`, `plan.json` and `view.png`.
+
+## What the number depends on
+
+- Height is mostly *number of layers x cloth thickness*. The 0.35 mm default is an estimate from the reference
+  video, not a measurement. Measure a pressed stack of the real cloth and divide by the number of layers.
+- Sizes are rounded to the precision grid (5 mm for a bed sheet, finer for small sheets). The app says so when it
+  rounds. Choose a finer one under *Cloth and accuracy*.
+- *Compare methods* folds the same plan three ways: exact, cloth-like, and with Newton cloth physics.
+
+## Files
+
+| File | |
+|---|---|
+| `foldbbox/fold_planner.py` | the app (Newton ViewerGL and ImGui) |
+| `foldbbox/fold_plan.py` | plan format, runner and command line: `python foldbbox/fold_plan.py plans/reference-video.json` |
+| `foldbbox/fold_warp.py`, `fold_line.py`, `cloth_settle.py` | fold engines |
+| `foldbbox/view_fold.py` | the earlier engineering viewer |
+| `foldbbox/test_*.py` | tests; run each file with Python |

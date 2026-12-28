@@ -1,0 +1,1238 @@
+#!/usr/bin/env python3
+"""
+fold_planner.py - Fold Planner: enter the sheet, place the board, build the fold sequence, read the finished size.
+
+Native window (Newton ViewerGL + its ImGui). Geometry from Warp through fold_plan.py. No browser, no animation:
+every state shown is a computed static state.
+
+    python foldbbox/fold_planner.py                                # opens on the reference video fold
+    python foldbbox/fold_planner.py plans/my_plan.json
+    python foldbbox/fold_planner.py --screenshot out.png --state 5 # the whole window as a PNG, then exit
+
+Colours mean one thing everywhere: blue = board, orange = bounding box, magenta = fold line.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+import warp as wp
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import fold_plan as fp  # noqa: E402
+from fold_line import flip_side_counts, line_frame  # noqa: E402
+from view_fold import _clip_halfplane, _clip_line_to_rect, box_edges, grid_indices, vertex_normals  # noqa: E402
+
+MM = 1e-3
+UNITS = {"mm": (1.0, 1), "cm": (10.0, 2), "in": (25.4, 2)}     # mm per unit, decimals
+
+INK, MUTED, PANEL, FIELD, LINE = "#18232E", "#566676", "#F6F8FA", "#FFFFFF", "#CDD6DE"
+ACTION, ACTION_HI, TINT = "#1D3A57", "#2C5480", "#E1E9F1"
+BLUE, ORANGE, MAGENTA, RED = "#1A73F2", "#C24E00", "#C4108F", "#B3261E"
+SCENE = "#CBD4DB"
+CLOTH_RGB, BOARD_RGB, BOX_RGB, TABLE_RGB = (0.86, 0.88, 0.92), (0.10, 0.45, 0.95), (1.0, 0.42, 0.05), (0.50, 0.55, 0.60)
+
+SHEETS = [("Single, 60 x 90 in", 1520, 2280), ("Double, 90 x 100 in", 2280, 2540), ("Queen, 90 x 105 in", 2290, 2670),
+          ("King, 108 x 108 in", 2740, 2740)]
+ADD = [("half", "Fold in half", "The whole packet, one side over the other"),
+       ("flap", "Fold a flap", "A set depth from one side, or a share of the size"),
+       ("edge", "Fold over the board", "What sticks out past one board edge"),
+       ("roll", "Roll the board", "Turn the board over with the cloth around it"),
+       ("wrap", "Wrap to board size", "Repeat until nothing sticks out"),
+       ("line", "Fold along a line", "Any angle, drawn on the top view"),
+       ("board", "Place the board", "Only once per plan")]
+SIDE_OPTS = [("left", "Left"), ("right", "Right"), ("front", "Front"), ("back", "Back")]
+
+
+def rgb(h: str):
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+class Geo:
+    """One static state on the GPU (metres), made when it is first shown."""
+
+    def __init__(self, st: dict, shape, board_t: float):
+        P = (np.asarray(st["pos"], np.float64) * MM).astype(np.float32)
+        idx = grid_indices(*shape)
+        self.cloth, self.idx = wp.array(P, dtype=wp.vec3), wp.array(idx, dtype=wp.int32)
+        self.cloth_n = wp.array(vertex_normals(P, idx), dtype=wp.vec3)
+        self.board = None
+        B = st.get("board_pos")
+        if B is not None and len(B):
+            bx, by = map(int, st["board_shape"])
+            off = np.array([0, 0, 0.5 * board_t])
+            V = (np.concatenate([B + off, B - off]) * MM).astype(np.float32)
+            g, n = np.arange(len(B)).reshape(bx, by), len(B)
+            rim = np.concatenate([g[:, 0], g[-1, 1:], g[-2::-1, -1], g[0, -2:0:-1]])
+            nxt = np.roll(rim, -1)
+            walls = np.stack([rim, nxt, nxt + n, rim, nxt + n, rim + n], 1).ravel()
+            top = grid_indices(bx, by)
+            F = np.concatenate([top, top.reshape(-1, 3)[:, ::-1].ravel() + n, walls]).astype(np.int32)
+            self.board, self.board_i = wp.array(V, dtype=wp.vec3), wp.array(F, dtype=wp.int32)
+            self.board_n = wp.array(vertex_normals(V, F), dtype=wp.vec3)
+        self.ext = np.array(st["bbox_extents_mm"], np.float64) * MM
+        x0, x1, y0, y1, h = self.ext
+        a, b = box_edges(x0, x1, y0, y1, 0.0, h)
+        self.box = wp.array(a, dtype=wp.vec3), wp.array(b, dtype=wp.vec3)
+        self.center = np.array([(x0 + x1) / 2, (y0 + y1) / 2, h / 2])
+        self.radius = 0.5 * float(np.linalg.norm([x1 - x0, y1 - y0, h]))
+
+    def draw(self, v, opacity: float):
+        c, r = self.center, 40 * self.radius
+        z = -0.004 * self.radius
+        q = np.array([[c[0] + a * r, c[1] + b * r, z] for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))], np.float32)
+        v.log_mesh("table", wp.array(q, dtype=wp.vec3), wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32),
+                   normals=wp.array(np.tile([0, 0, 1], (4, 1)).astype(np.float32), dtype=wp.vec3),
+                   color=TABLE_RGB, roughness=1.0, metallic=0.0)
+        v.log_mesh("cloth", self.cloth, self.idx, normals=self.cloth_n, backface_culling=False, color=CLOTH_RGB,
+                   roughness=0.95, metallic=0.0, opacity=opacity)
+        if self.board is None:
+            v.log_mesh("board", wp.zeros(3, dtype=wp.vec3), wp.array([0, 1, 2], dtype=wp.int32), hidden=True)
+        else:
+            v.log_mesh("board", self.board, self.board_i, normals=self.board_n, backface_culling=False,
+                       color=BOARD_RGB, roughness=0.8, metallic=0.0)
+        v.log_lines("bbox", *self.box, BOX_RGB)
+
+
+def top_view(st: dict, res: float):
+    """Coarse picture from above for the 2D view: runs of (x0, x1, y0, y1, height share). Display only."""
+    if "_top" not in st:
+        x0, x1, y0, y1, h = st["bbox_extents_mm"]
+        c = max(max(x1 - x0, y1 - y0) / 120.0, 1.5 * res)
+
+        def runs(P, z):
+            i, j = (np.floor((P[:, k] - o) / c).astype(int) for k, o in ((0, x0), (1, y0)))
+            i, j = i - min(0, i.min()), j - min(0, j.min())
+            G = np.full((i.max() + 1, j.max() + 1), -1.0)
+            np.maximum.at(G, (i, j), z)
+            out = []
+            for a, col in enumerate(G):
+                cut = np.flatnonzero(np.diff(col)) + 1
+                for s, e in zip(np.r_[0, cut], np.r_[cut, len(col)]):
+                    if col[s] >= 0:
+                        out.append((x0 + a * c, min(x0 + (a + 1) * c, x1), y0 + s * c, min(y0 + e * c, y1), col[s]))
+            return out
+        P, B = st["pos"], st.get("board_pos")
+        st["_top"] = (runs(P, np.round(np.clip(P[:, 2] / max(h, 1e-6), 0, 1) * 4) / 4),
+                      [] if B is None else runs(B, np.ones(len(B))))
+    return st["_top"]
+
+
+class App:
+    def __init__(self, viewer, plan: dict, path: str | None = None):
+        self.v, self.path = viewer, path
+        self.unit = "mm"
+        self.undo, self.redo = [], []
+        self.sel = None                 # selected step, or None = follow the finished packet
+        self.vi = None                  # state shown (index into run.states), None = last
+        self.edit = {}                  # text being typed, not yet applied
+        self.disp, self.free_area = (1600, 900), (400, 1250, 60, 800)      # window; part not under panels (px)
+        self.see, self.toast = False, ("", 0.0, False)
+        self.drag = None
+        self.dialog = None
+        self.job = self.job_dir = None
+        self.job_rows, self.shown = {}, None    # results per model; shown = (model name, Geo, bbox)
+        self.geo_key, self.geo, self.redraw = None, None, True
+        self.frame_view, self.framed = "iso", None
+        self.run = self.pending = None
+        self.plan = plan
+        self.last = self.saved = json.dumps(plan)
+        self.due = time.time() + 0.3    # time of the next recompute (0 = nothing to do); first paint the window
+        self.scroll_to = None
+
+    # ---------------------------------------------------------------- units and text
+    def num(self, mm: float, dec: int | None = None) -> str:
+        k, d = UNITS[self.unit]
+        s = f"{mm / k:.{d if dec is None else dec}f}"
+        return s.rstrip("0").rstrip(".") if "." in s else s
+
+    def fmt(self, mm: float) -> str:
+        return f"{self.num(mm)} {self.unit}"
+
+    def exact(self, mm: float) -> str:
+        """Result figures keep their last decimal, so the three sizes line up."""
+        k, d = UNITS[self.unit]
+        return f"{mm / k:.{d}f} {self.unit}"
+
+    def size(self, b) -> str:
+        return f"{self.num(b[0])} \u00d7 {self.num(b[1])} \u00d7 {self.num(b[2])} {self.unit}"
+
+    def say(self, text: str, bad: bool = False):
+        self.toast = (text, time.time(), bad)
+
+    # ---------------------------------------------------------------- plan changes
+    def changed(self):
+        now = json.dumps(self.plan)
+        if now == self.last:
+            return
+        self.undo.append(self.last)
+        del self.undo[:-200]
+        self.redo.clear()
+        self.last = now
+        self._restart()
+
+    def _restart(self):
+        self.due, self.pending = time.time() + 0.15, None
+        self.stop_job()
+        self.job_rows, self.shown = {}, None
+
+    def step_history(self, src: list, dst: list):
+        if src:
+            dst.append(self.last)
+            self.last = src.pop()
+            self.plan = json.loads(self.last)
+            self.sel = None if self.sel is None or self.sel >= len(self.plan["steps"]) else self.sel
+            self.edit.clear()
+            self._restart()
+
+    def set_plan(self, plan: dict, path: str | None):
+        self.plan, self.path, self.sel, self.vi = plan, path, None, None
+        self.edit.clear()
+        self.changed()
+        self.saved = json.dumps(plan)
+
+    def tick(self):
+        """Work between frames: recompute (one fold at a time), watch the physics job and the file dialog."""
+        if self.due and time.time() >= self.due and self.drag is None:
+            self.due, self.pending = 0.0, fp.PlanRun(self.plan, fmt=self.fmt)
+        if self.pending is not None:
+            t0 = time.time()
+            while time.time() - t0 < 0.03 and self.pending.advance():
+                pass
+            if self.pending.done:
+                self.run, self.pending = self.pending, None
+                self._absorb()
+        self._poll_job()
+        if self.dialog and self.dialog[1].ready():
+            kind, dlg = self.dialog
+            self.dialog = None
+            got = dlg.result()
+            got = got[0] if isinstance(got, list) and got else got
+            if got:
+                self.open(got) if kind == "open" else self.save(got)
+
+    def _absorb(self):
+        for mine, theirs in zip(self.plan["steps"], self.run.plan["steps"]):   # a new line got its start position
+            if mine["kind"] == "line" and mine["a"] is None and theirs["a"] is not None:
+                mine.update(a=theirs["a"], b=theirs["b"], flip=theirs["flip"])
+        self.last = json.dumps(self.plan)
+        self.vi = None if self.sel is None else self.state_of(self.sel)
+        self.redraw = True
+
+    def state_of(self, step: int):
+        """Last state that belongs to a step; the newest one before it if the step failed."""
+        if self.run is None:
+            return None
+        got = [i for i, s in enumerate(self.run.states) if s["step"] <= step]
+        return got[-1] if got else None
+
+    def select(self, step):
+        self.sel = step
+        self.vi = None if step is None else self.state_of(step)
+        self.shown, self.redraw = None, True
+
+    @property
+    def view_i(self) -> int:
+        n = len(self.run.states)
+        return n - 1 if self.vi is None else min(self.vi, n - 1)
+
+    # ---------------------------------------------------------------- files
+    def open(self, path: str):
+        try:
+            self.set_plan(fp.load_plan(path), path)
+            self.say(f"Opened {os.path.basename(path)}")
+        except fp.PlanError as ex:
+            self.say(str(ex), True)
+
+    def save(self, path: str):
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        try:
+            fp.save_plan(self.plan, path)
+        except OSError as ex:
+            self.say(f"Could not save: {ex}", True)
+            return
+        self.path, self.saved = path, json.dumps(self.plan)
+        self.say(f"Saved {os.path.basename(path)}")
+
+    def ask_file(self, kind: str):
+        from imgui_bundle import portable_file_dialogs as pfd
+        folder = os.path.join(os.path.dirname(HERE), "plans")
+        flt = ["Fold plan (*.json)", "*.json"]
+        if kind == "open":
+            self.dialog = kind, pfd.open_file("Open fold plan", folder, flt)
+        else:
+            self.dialog = kind, pfd.save_file("Save fold plan", self.path or os.path.join(folder, self.slug() + ".json"),
+                                              flt)
+
+    def slug(self) -> str:
+        return re.sub(r"[^\w-]+", "-", self.plan["name"]).strip("-").lower() or "fold-plan"
+
+    def busy(self) -> bool:
+        return self.run is None or self.pending is not None or bool(self.due)
+
+    def export(self, root: str | None = None):
+        """result.json (sizes after every step), steps.csv, plan.json and view.png in a new folder."""
+        root = root or os.path.join(os.path.dirname(HERE), "exports")
+        out = os.path.join(root, f"{self.slug()}-{time.strftime('%Y%m%d-%H%M%S')}")
+        try:
+            os.makedirs(out, exist_ok=True)
+            s = self.run.summary()
+            with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
+                json.dump(dict(s, plan=self.plan, compared=self.job_rows), f, indent=2, ensure_ascii=False)
+            with open(os.path.join(out, "steps.csv"), "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(["step", "action", "width x (mm)", "length y (mm)", "height (mm)"])
+                w.writerows([r["step"], r["action"], *r["bbox_mm"].values()] for r in s["stages"])
+            fp.save_plan(self.plan, os.path.join(out, "plan.json"))
+            from PIL import Image
+            Image.fromarray(self.v.get_frame().numpy()).save(os.path.join(out, "view.png"))
+        except OSError as ex:
+            self.say(f"Could not export: {ex}", True)
+            return None
+        self.say(f"Exported to {os.path.relpath(out)}")
+        return out
+
+    # ---------------------------------------------------------------- three models (separate process)
+    def start_job(self):
+        self.stop_job()
+        self.job_rows = {}
+        self.job_dir = tempfile.TemporaryDirectory(prefix="fold_planner_", ignore_cleanup_errors=True)
+        f = os.path.join(self.job_dir.name, "plan.json")
+        fp.save_plan(self.plan, f)
+        self.job = subprocess.Popen([sys.executable, os.path.join(HERE, "fold_plan.py"), f, "--compare",
+                                     self.job_dir.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.job_t0 = time.time()
+
+    def stop_job(self):
+        if self.job is not None and self.job.poll() is None:
+            self.job.kill()
+            self.job.wait()
+        self.job = None
+
+    def _poll_job(self):
+        if self.job is None:
+            return
+        over = self.job.poll() is not None
+        try:
+            with open(os.path.join(self.job_dir.name, "results.json"), encoding="utf-8") as f:
+                self.job_rows = json.load(f)["rows"]
+        except (OSError, json.JSONDecodeError):
+            pass
+        if over:
+            self.job = None
+            if len(self.job_rows) < 3:
+                self.say("The comparison stopped early. Run it again.", True)
+
+    def show_model(self, m: str):
+        try:
+            with np.load(os.path.join(self.job_dir.name, f"{m}.npz")) as z:
+                st = {"pos": z["pos"], "board_pos": z["board_pos"], "board_shape": z["board_shape"],
+                      "bbox_extents_mm": z["ext"]}
+                self.shown = (m, Geo(st, z["shape"], self.plan["board"]["t"]), self.job_rows[m]["bbox"])
+        except OSError as ex:
+            self.say(f"Could not load this result: {ex}", True)
+            return
+        self.redraw = True
+
+    # ---------------------------------------------------------------- 3D scene
+    def draw_scene(self):
+        if not self.redraw or self.run is None or not self.run.states:
+            return
+        self.redraw = False
+        if self.shown:
+            geo = self.shown[1]
+        else:
+            st = self.run.states[self.view_i]
+            if self.geo_key is not st:
+                self.geo_key, self.geo = st, Geo(st, self.run.shape, self.run.params.board_t)
+            geo = self.geo
+        # see through: many layers add up, so each one gets fainter the thicker the packet is
+        layers = max(1.0, geo.ext[4] / MM / (self.plan["sheet"]["t"] * self.plan["cloth"]["loft"]))
+        geo.draw(self.v, 1.0 if not self.see else max(0.012, 1 - 0.35 ** (1 / layers)))
+        self.v.renderer._shadow_extents = 2.5 * geo.radius     # Newton's default suits a 10 m scene
+        self.now = geo
+        if self.framed is None or not 0.8 < geo.radius / self.framed[0] < 1.25 or \
+                np.linalg.norm(geo.center - self.framed[1]) > 0.3 * geo.radius:
+            self.frame(self.frame_view)
+
+    def frame(self, view: str):
+        self.frame_view, g, cam = view, self.now, self.v.camera
+        d = {"iso": (0.62, -1.0, 0.80), "top": (0.0, -0.02, 1.0), "front": (0.0, -1.0, 0.12),
+             "side": (1.0, 0.0, 0.12)}[view]
+        d = np.array(d) / np.linalg.norm(d)
+        x0, x1, y0, y1, h = g.ext
+        corners = [np.array([x, y, z]) for x in (x0, x1) for y in (y0, y1) for z in (0.0, h)]
+        W, H = self.disp
+        L, R, T, B = self.free_area
+        dist = 1.2 * g.radius
+        look = g.center.copy()
+        for _ in range(60):                 # step back until every corner of the box is inside the free area
+            cam.near, cam.far = dist * 0.02, dist * 60
+            self.v.set_camera(wp.vec3(*map(float, look + d * dist)))
+            cam.look_at(wp.vec3(*map(float, look)))
+            cam.sync_pivot_to_view(dist)
+            k = 2 * dist * math.tan(math.radians(cam.fov) / 2) / H      # metres per pixel at the pivot
+            cam.pan(-((L + R) - W) / 2 * k, ((T + B) - H) / 2 * k)
+            q = [self.project(c) for c in corners]
+            if all(p is not None and L < p[0] < R and T < p[1] < B for p in q):
+                break
+            dist *= 1.05
+        self.framed = (g.radius, g.center)
+
+    def project(self, q):
+        cam = self.v.camera
+        c = np.append(q, 1.0) @ np.asarray(cam.get_view_matrix()).reshape(4, 4) \
+            @ np.asarray(cam.get_projection_matrix()).reshape(4, 4)
+        if c[3] <= 1e-6:
+            return None
+        return np.array([(c[0] / c[3] + 1) / 2 * self.disp[0], (1 - c[1] / c[3]) / 2 * self.disp[1]])
+
+    def dimension_labels(self):
+        """Width, length and height written on the box edges nearest the camera."""
+        ig, g = self.ig, self.now
+        x0, x1, y0, y1, h = g.ext
+        cam = np.array([float(v) for v in self.v.camera.pos])
+        xe = x1 if cam[0] >= g.center[0] else x0
+        ye = y1 if cam[1] > g.center[1] else y0
+        xo = x0 if xe == x1 else x1
+        bbox = self.shown[2] if self.shown else self.run.states[self.view_i]["bbox"]
+        mid = self.project(g.center)
+        if mid is None:
+            return
+        dl = ig.get_background_draw_list()
+        for name, v, q, e in (("W", bbox[0], ((x0 + x1) / 2, ye, 0), ((x0, ye, 0), (x1, ye, 0))),
+                              ("L", bbox[1], (xe, (y0 + y1) / 2, 0), ((xe, y0, 0), (xe, y1, 0))),
+                              ("H", bbox[2], (xo, ye, h / 2), None)):
+            p = self.project(np.array(q))
+            if p is None:
+                continue
+            if e:       # an edge seen end-on has no readable length in this view
+                e0, e1 = self.project(np.array(e[0])), self.project(np.array(e[1]))
+                if e0 is None or e1 is None or abs(e1 - e0).max() < 0.12 * self.disp[1]:
+                    continue
+            out = p - mid
+            p = p + out / max(np.linalg.norm(out), 1.0) * 34 * self.s
+            text, fs = f"{name}  {self.exact(v)}", 17 * self.s
+            w = self.measure(self.f_num, fs, text)
+            m = w.x / 2 + 14 * self.s           # keep the whole label clear of the side panels
+            p[0] = np.clip(p[0], 404 * self.s + m, self.disp[0] - 346 * self.s - m)
+            a = (p[0] - w.x / 2 - 8 * self.s, p[1] - w.y / 2 - 4 * self.s)
+            dl.add_rect_filled(a, (a[0] + w.x + 16 * self.s, a[1] + w.y + 8 * self.s), self.c(FIELD, 0.95), 4 * self.s)
+            dl.add_text(self.f_num, fs, (a[0] + 8 * self.s, a[1] + 4 * self.s), self.c(ORANGE), text)
+
+    # ---------------------------------------------------------------- look
+    def setup_ui(self):
+        gui = self.v.gui
+        self.ig = ig = gui.ui.imgui
+        ig.get_io().set_ini_filename(None)      # fixed layout: nothing to remember, no imgui.ini written
+        fonts, win = ig.get_io().fonts, os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts")
+
+        def font(*names):
+            for n in names:
+                if os.path.exists(os.path.join(win, n)):
+                    return fonts.add_font_from_file_ttf(os.path.join(win, n), 16.0)
+            return fonts.add_font_default()
+        self.f_body, self.f_bold = font("segoeui.ttf"), font("seguisb.ttf", "segoeuib.ttf")
+        self.f_num = font("bahnschrift.ttf", "seguisb.ttf")
+        gui.ui._setup_dark_style = self.theme   # re-applied by Newton when the display scale changes
+        gui.ui._apply_dpi_scaling()
+        gui._render_ui = self.ui
+        gui.handle_key_press = lambda *a, **k: None         # Esc must not close the window mid-demo
+        gui.update_camera_from_keys = lambda *a, **k: None
+        gui.handle_mouse_drag = self.mouse_drag
+        r = self.v.renderer
+        r.draw_sky, r.sky_upper, r.sky_lower = False, rgb(SCENE), rgb(SCENE)
+        r.line_width, r.exposure = 2.5, 1.15
+        r.ambient_sky, r.ambient_ground = (0.55, 0.57, 0.62), (0.22, 0.23, 0.27)
+        sun = np.array([-0.55, -0.35, 0.75])
+        r._sun_direction = sun / np.linalg.norm(sun)
+        r.set_title("Fold Planner")
+
+    def theme(self):
+        ig = self.ig
+        st, C = ig.get_style(), ig.Col_
+        ig.style_colors_light()
+        st.window_padding, st.frame_padding, st.item_spacing = (16, 12), (9, 5), (8, 6)
+        st.item_inner_spacing, st.cell_padding = (6, 4), (6, 4)
+        st.window_rounding = st.child_rounding = st.scrollbar_rounding = 0.0
+        st.frame_rounding = st.popup_rounding = st.grab_rounding = 4.0
+        st.window_border_size, st.child_border_size, st.frame_border_size, st.popup_border_size = 0, 1, 1, 1
+        st.scrollbar_size, st.disabled_alpha = 11, 0.45
+        for col, h, a in ((C.text, INK, 1), (C.text_disabled, MUTED, 1), (C.window_bg, PANEL, 1), (C.child_bg, PANEL, 0),
+                          (C.popup_bg, FIELD, 1), (C.border, LINE, 1), (C.border_shadow, INK, 0), (C.frame_bg, FIELD, 1),
+                          (C.frame_bg_hovered, FIELD, 1), (C.frame_bg_active, FIELD, 1), (C.button, FIELD, 1),
+                          (C.button_hovered, TINT, 1), (C.button_active, LINE, 1), (C.header, TINT, 1),
+                          (C.header_hovered, TINT, 1), (C.header_active, LINE, 1), (C.check_mark, ACTION, 1),
+                          (C.slider_grab, ACTION, 1), (C.slider_grab_active, ACTION_HI, 1), (C.separator, LINE, 1),
+                          (C.scrollbar_bg, PANEL, 0), (C.scrollbar_grab, LINE, 1), (C.nav_cursor, ACTION_HI, 1),
+                          (C.text_selected_bg, "#B9D3F0", 1), (C.drag_drop_target, ACTION_HI, 1)):
+            st.set_color_(col, ig.ImVec4(*rgb(h), a))
+
+    def c(self, h: str, a: float = 1.0) -> int:
+        return self.ig.color_convert_float4_to_u32(self.ig.ImVec4(*rgb(h), a))
+
+    def mouse_drag(self, x, y, dx, dy, buttons, to_fb, modifiers=0):
+        """Left drag turns the packet, right or middle drag moves it (wheel zooms)."""
+        import pyglet
+        gui, cam = self.v.gui, self.v.camera
+        if gui.should_ignore_mouse_input():
+            return
+        if buttons & pyglet.window.mouse.LEFT:
+            cam.orbit(delta_yaw=-dx * 0.25, delta_pitch=dy * 0.25)
+        elif buttons & (pyglet.window.mouse.RIGHT | pyglet.window.mouse.MIDDLE):
+            k = gui._camera_pan_scale()
+            cam.pan(-dx * k, -dy * k)
+
+    # ---------------------------------------------------------------- small widgets
+    def text(self, t: str, color: str = INK, font=None, size: float = 16, wrap: bool = True):
+        ig = self.ig
+        ig.push_font(font or self.f_body, size)
+        ig.push_style_color(ig.Col_.text, self.c(color))
+        if wrap:
+            ig.push_text_wrap_pos(0.0)
+        ig.text_unformatted(t)
+        if wrap:
+            ig.pop_text_wrap_pos()
+        ig.pop_style_color()
+        ig.pop_font()
+
+    def measure(self, font, px: float, t: str, wrap: float = -1.0):
+        self.ig.push_font(font, px / self.s)
+        z = self.ig.calc_text_size(t, False, wrap)
+        self.ig.pop_font()
+        return z
+
+    def right(self, w: float):
+        """Continue the current row, right-aligned for something w wide."""
+        ig = self.ig
+        ig.same_line()
+        ig.set_cursor_pos_x(ig.get_cursor_pos_x() + max(0.0, ig.get_content_region_avail().x - w))
+
+    def heading(self, t: str):
+        self.text(t, INK, self.f_num, 19)
+
+    def button(self, label: str, primary=False, enabled=True, w: float = 0.0, tip: str = "") -> bool:
+        ig = self.ig
+        ig.begin_disabled(not enabled)
+        if primary:
+            for col, h in ((ig.Col_.button, ACTION), (ig.Col_.button_hovered, ACTION_HI), (ig.Col_.button_active, INK),
+                           (ig.Col_.text, FIELD)):
+                ig.push_style_color(col, self.c(h))
+        hit = ig.button(label, (w, 0))
+        if primary:
+            ig.pop_style_color(4)
+        ig.end_disabled()
+        if tip and ig.is_item_hovered(ig.HoveredFlags_.delay_short | ig.HoveredFlags_.allow_when_disabled):
+            ig.set_tooltip(tip)
+        return hit
+
+    def seg(self, key: str, options, value, w: float | None = None):
+        """One choice out of a few, all visible. Returns the (possibly new) value."""
+        ig = self.ig
+        w = (w or ig.get_content_region_avail().x) / len(options)
+        ig.push_style_var(ig.StyleVar_.item_spacing, (0, ig.get_style().item_spacing.y))
+        ig.push_style_var(ig.StyleVar_.frame_rounding, 0.0)
+        for i, (k, label) in enumerate(options):
+            on = k == value
+            if i:
+                ig.same_line()
+            if on:
+                for col in (ig.Col_.button, ig.Col_.button_hovered):
+                    ig.push_style_color(col, self.c(ACTION))
+                ig.push_style_color(ig.Col_.text, self.c(FIELD))
+            if ig.button(f"{label}##{key}{k}", (w, 0)):
+                value = k
+            if on:
+                ig.pop_style_color(3)
+        ig.pop_style_var(2)
+        return value
+
+    def number(self, key: str, value: float, suffix: str, scale: float = 1.0, dec: int = 1, w: float = -1.0):
+        """Number field applied on Enter or when leaving the field, so half-typed values never fold."""
+        ig = self.ig
+        shown = self.edit.get(key, value / scale)
+        txt = f"{shown:.{dec}f}".rstrip("0").rstrip(".") if dec else f"{shown:.0f}"
+        d = len(txt.split(".")[1]) if "." in txt else 0
+        ig.set_next_item_width(w)
+        ch, v = ig.input_float(f"##{key}", shown, 0.0, 0.0, f"%.{d}f{' ' + suffix.replace('%', '%%') if suffix else ''}",
+                               ig.InputTextFlags_.auto_select_all)
+        if ch:
+            self.edit[key] = v
+        if ig.is_item_deactivated():
+            return self.edit.pop(key, value / scale) * scale if key in self.edit else value
+        return value
+
+    def column(self, i: int, w: float):
+        """Start column i of a row of equal columns w wide, all with the same top."""
+        ig = self.ig
+        if i == 0:
+            self.row = ig.get_cursor_pos()
+        ig.set_cursor_pos((self.row.x + i * (w + ig.get_style().item_spacing.x), self.row.y))
+        ig.begin_group()
+
+    def column_end(self):
+        self.ig.end_group()
+
+    def dims(self, d: dict, fields, cols: int | None = None):
+        """A row of labelled length fields that write straight into the plan."""
+        ig = self.ig
+        n = cols or len(fields)
+        gap = ig.get_style().item_spacing.x
+        w = (ig.get_content_region_avail().x - gap * (n - 1)) / n
+        for i, (key, label) in enumerate(fields):
+            self.column(i % n, w)
+            self.text(label, MUTED, size=14, wrap=False)
+            k, dec = UNITS[self.unit]
+            v = self.number(f"{id(d)}{key}", d[key], self.unit, k, dec + (1 if key == "t" else 0), w)
+            self.column_end()
+            if v != d[key]:
+                d[key] = v
+                self.changed()
+
+    # ---------------------------------------------------------------- window
+    def ui(self):
+        ig = self.ig
+        self.s = s = self.v.gui.ui.dpi_scale
+        io = ig.get_io()
+        self.disp = W, H = io.display_size.x, io.display_size.y
+        ig.push_font(self.f_body, 16)
+        top, left, right, strip = 54 * s, 404 * s, 346 * s, 94 * s
+        self.free_area = (left + 56 * s, W - right - 56 * s, top + 66 * s, H - strip - 42 * s)
+        F = ig.WindowFlags_
+        flags = F.no_decoration | F.no_move | F.no_saved_settings | F.no_bring_to_front_on_focus
+        ready = self.run is not None and bool(self.run.states)
+        if ready:
+            self.dimension_labels()
+
+        def panel(name, x, y, w, h, body, pad=(16, 14), extra=0):
+            ig.set_next_window_pos((x, y))
+            ig.set_next_window_size((w, h))
+            ig.push_style_var(ig.StyleVar_.window_padding, (pad[0] * s, pad[1] * s))
+            ig.begin(name, None, flags | extra)
+            ig.pop_style_var()
+            body()
+            ig.end()
+        panel("top", 0, 0, W, top, self.ui_top, (16, 10))
+        scroll = F.no_decoration & ~F.no_scrollbar
+        flags = scroll | F.no_move | F.no_saved_settings | F.no_bring_to_front_on_focus
+        panel("inputs", 0, top + s, left, H - top - s, self.ui_inputs)
+        panel("result", W - right, top + s, right, H - top - s, self.ui_result)
+        if ready:
+            panel("states", left + s, H - strip, W - left - right - 2 * s, strip, self.ui_strip, (12, 10),
+                  F.horizontal_scrollbar)
+            panel("views", left + 14 * s, top + 14 * s, 410 * s, 40 * s, self.ui_views, (0, 0),
+                  F.no_background | F.no_scrollbar)
+        if not io.want_text_input:
+            for chord, act in ((ig.Key.z, lambda: self.step_history(self.undo, self.redo)),
+                               (ig.Key.y, lambda: self.step_history(self.redo, self.undo)),
+                               (ig.Key.s, lambda: self.save(self.path) if self.path else self.ask_file("save")),
+                               (ig.Key.o, lambda: self.ask_file("open"))):
+                if io.key_ctrl and ig.is_key_pressed(chord, False):
+                    act()
+            if self.sel is not None and ig.is_key_pressed(ig.Key.delete, False):
+                self.remove(self.sel)
+        ig.pop_font()
+
+    def ui_top(self):
+        ig, s = self.ig, self.s
+        ig.align_text_to_frame_padding()
+        self.text("Fold Planner", INK, self.f_num, 22, wrap=False)
+        ig.same_line(0, 24 * s)
+        ig.set_next_item_width(230 * s)
+        _, name = ig.input_text("##name", self.plan["name"])
+        self.plan["name"] = name
+        if ig.is_item_deactivated_after_edit():
+            self.changed()
+        ig.same_line()
+        if self.button("Open", tip="Open a saved plan (Ctrl+O)"):
+            self.ask_file("open")
+        ig.same_line()
+        if self.button("Save", tip="Save this plan (Ctrl+S)"):
+            self.save(self.path) if self.path else self.ask_file("save")
+        ig.same_line()
+        if self.button("Undo", enabled=bool(self.undo), tip="Ctrl+Z"):
+            self.step_history(self.undo, self.redo)
+        ig.same_line()
+        if self.button("Redo", enabled=bool(self.redo), tip="Ctrl+Y"):
+            self.step_history(self.redo, self.undo)
+        text, t0, bad = self.toast
+        if text and time.time() - t0 < (12 if bad else 6):
+            ig.same_line(0, 18 * s)
+            p = ig.get_cursor_screen_pos()
+            ig.push_clip_rect(p, (self.disp[0] - 330 * s, p.y + 40 * s), True)
+            self.text(text, RED if bad else MUTED, wrap=False)
+            ig.pop_clip_rect()
+        ig.same_line(self.disp[0] - (16 + 150 + 12 + 130) * s)
+        u = self.seg("unit", [(k, k) for k in UNITS], self.unit, 150 * s)
+        if u != self.unit:
+            self.unit = u
+            self.edit.clear()
+        ig.same_line(0, 12 * s)
+        if self.button("Export result", True, enabled=not self.busy() and bool(self.run.states), w=130 * s,
+                       tip="Sizes, step list, plan and picture in a new folder"):
+            self.export()
+
+    # ---------------------------------------------------------------- left: sheet, board, sequence
+    def ui_inputs(self):
+        ig, s, P = self.ig, self.s, self.plan
+        self.heading("Sheet")
+        cur = next((n for n, w, l_ in SHEETS if (P["sheet"]["w"], P["sheet"]["l"]) == (w, l_)), "Custom size")
+        ig.set_next_item_width(-1)
+        if ig.begin_combo("##sheet", cur):
+            for n, w, l_ in SHEETS:
+                if ig.selectable(n, n == cur)[0]:
+                    P["sheet"].update(w=float(w), l=float(l_))
+                    self.changed()
+            ig.end_combo()
+        self.dims(P["sheet"], [("w", "Width"), ("l", "Length"), ("t", "Thickness")])
+        ig.dummy((0, 4 * s))
+        self.heading("Board")
+        b = P["board"]
+        self.dims(b, [("w", "Width"), ("l", "Length"), ("t", "Thickness")])
+        self.ui_board_place()
+        for key, label in (("turned", "Turn 90\u00b0"), ("foldable", "Board can be folded")):
+            ch, b[key] = ig.checkbox(label, b[key])
+            ig.same_line(0, 18 * s)
+            if ch:
+                self.changed()
+        ig.new_line()
+        ig.dummy((0, 4 * s))
+        self.ui_sequence()
+        ig.dummy((0, 6 * s))
+        if ig.collapsing_header("Cloth and accuracy"):
+            self.ui_cloth()
+
+    def ui_board_place(self):
+        """Board position as the distance from the cloth's left and front edges (kept as an offset from centre)."""
+        ig, b = self.ig, self.plan["board"]
+        i = next((i for i, st in enumerate(self.run.states) if st.get("board_pos") is not None), None) if self.run else None
+        if i is None:
+            self.dims(b, [("dx", "Right of centre"), ("dy", "Behind centre")])
+        else:
+            x0, x1, y0, y1, _ = self.run.states[i - 1]["bbox_extents_mm"]
+            bw, bl = fp.board_size(self.plan)
+            base = {"x": (x1 - x0 - bw) / 2, "y": (y1 - y0 - bl) / 2}
+            pos = {"x": base["x"] + b["dx"], "y": base["y"] + b["dy"]}
+            w = (ig.get_content_region_avail().x - 2 * ig.get_style().item_spacing.x) / 3
+            k, dec = UNITS[self.unit]
+            for i, (ax, d, label) in enumerate((("x", "dx", "From left edge"), ("y", "dy", "From front edge"))):
+                self.column(i, w)
+                self.text(label, MUTED, size=14, wrap=False)
+                v = self.number(f"place{ax}", pos[ax], self.unit, k, dec, w)
+                self.column_end()
+                if v != pos[ax]:
+                    b[d] = round(v - base[ax], 3)
+                    self.changed()
+            self.column(2, w)
+            self.text(" ", size=14)
+            if self.button("Centre", enabled=bool(b["dx"] or b["dy"]), w=w):
+                b["dx"] = b["dy"] = 0.0
+                self.changed()
+            self.column_end()
+
+    def ui_sequence(self):
+        ig, s = self.ig, self.s
+        steps = self.plan["steps"]
+        self.heading("Fold sequence")
+        self.right(204 * s)
+        if self.button("Add a fold", True, w=102 * s):
+            ig.open_popup("add")
+        ig.same_line(0, 6 * s)
+        if self.button("Templates", w=96 * s, tip="Replace the sequence with a ready-made one"):
+            ig.open_popup("templates")
+        if ig.begin_popup("templates"):
+            for name, seq in fp.TEMPLATES.items():
+                if ig.menu_item_simple(name):
+                    self.plan["steps"] = fp.normalise({"steps": seq})["steps"]
+                    self.sel = self.vi = None
+                    self.changed()
+            ig.end_popup()
+        ig.set_next_window_size((360 * s, 0))
+        if ig.begin_popup("add"):
+            for kind, name, hint in ADD:
+                off = kind == "board" and any(q["kind"] == "board" for q in steps)
+                if off:
+                    continue
+                p = ig.get_cursor_screen_pos()
+                if ig.selectable(f"##add{kind}", False, 0, (0, 44 * s))[0]:
+                    self.add(kind)
+                dl = ig.get_window_draw_list()
+                dl.add_text(self.f_bold, 16 * s, (p.x + 6 * s, p.y + 2 * s), self.c(INK), name)
+                dl.add_text(self.f_body, 14 * s, (p.x + 6 * s, p.y + 22 * s), self.c(MUTED), hint)
+            ig.end_popup()
+        ig.push_style_var(ig.StyleVar_.item_spacing, (8 * s, 2 * s))
+        for i in range(len(steps)):
+            if i < len(steps):
+                self.ui_step(i)
+        ig.pop_style_var()
+
+    def add(self, kind: str):
+        steps = self.plan["steps"]
+        at = len(steps) if self.sel is None else self.sel + 1
+        steps.insert(at, fp.new_step(kind))
+        self.sel = at
+        self.changed()
+
+    def remove(self, i: int):
+        del self.plan["steps"][i]
+        self.sel = None if not self.plan["steps"] else max(0, i - 1)
+        self.changed()
+
+    def move(self, i: int, j: int):
+        steps = self.plan["steps"]
+        if 0 <= j < len(steps) and i != j:
+            steps.insert(j, steps.pop(i))
+            self.sel = j
+            self.changed()
+
+    def ui_step(self, i: int):
+        ig, s = self.ig, self.s
+        st, on = self.plan["steps"][i], self.sel == i
+        w = ig.get_content_region_avail().x
+        sub, col = "", MUTED
+        if self.busy():
+            sub = "Updating"
+        elif self.run.error and self.run.error[0] == i:
+            sub, col = self.run.error[1], RED
+        elif self.run.error and self.run.error[0] < i:
+            sub = "Not reached"
+        else:
+            k = self.state_of(i)
+            if k is not None:
+                sub = self.size(self.run.states[k]["bbox"])
+        tw = w - 44 * s
+        sh = self.measure(self.f_body, 14 * s, sub, tw).y if sub else 0
+        h = 31 * s + sh
+        p = ig.get_cursor_screen_pos()
+        if ig.invisible_button(f"##step{i}", (w, h)):
+            self.select(None if on else i)
+        hov = ig.is_item_hovered()
+        if ig.begin_drag_drop_source():
+            ig.set_drag_drop_payload_py_id("step", i)
+            ig.text_unformatted(fp.describe(st, self.fmt))
+            ig.end_drag_drop_source()
+        if ig.begin_drag_drop_target():
+            got = ig.accept_drag_drop_payload_py_id("step")
+            if got is not None:
+                self.move(got.data_id, i)
+            ig.end_drag_drop_target()
+        dl = ig.get_window_draw_list()
+        if on or hov:
+            dl.add_rect_filled(p, (p.x + w, p.y + h), self.c(TINT, 1.0 if on else 0.6), 4 * s)
+        dot = self.c(RED if col == RED else BLUE if st["kind"] == "board" else ACTION)
+        dl.add_circle_filled((p.x + 18 * s, p.y + 18 * s), 11 * s, dot)
+        n = str(i + 1)
+        nw = self.measure(self.f_num, 14 * s, n)
+        dl.add_text(self.f_num, 14 * s, (p.x + 18 * s - nw.x / 2, p.y + 18 * s - nw.y / 2), self.c(FIELD), n)
+        dl.add_text(self.f_bold if on else self.f_body, 16 * s, (p.x + 38 * s, p.y + 5 * s), self.c(INK),
+                    fp.describe(st, self.fmt))
+        if sub:
+            dl.add_text(self.f_body, 14 * s, (p.x + 38 * s, p.y + 26 * s), self.c(col), sub, tw)
+        if on:
+            ig.indent(38 * s)
+            ig.push_style_var(ig.StyleVar_.item_spacing, (8 * s, 6 * s))
+            ig.push_id(i)
+            self.ui_step_editor(i, self.plan["steps"][i])
+            ig.pop_id()
+            ig.pop_style_var()
+            ig.unindent(38 * s)
+            ig.dummy((0, 4 * s))
+
+    def ui_step_editor(self, i: int, st: dict):
+        ig, s = self.ig, self.s
+        old = json.dumps(st)
+        k = st["kind"]
+        full = ig.get_content_region_avail().x
+        lab = {"half": "Side that moves", "flap": "Side that moves", "edge": "Side that moves", "roll": "Roll towards"}
+        if k in lab:
+            self.text(lab[k], MUTED, size=14)
+            st["side"] = self.seg("side", SIDE_OPTS, st["side"])
+        half = (full - ig.get_style().item_spacing.x) / 2
+        unit_k, dec = UNITS[self.unit]
+        if k == "flap":
+            self.text("Flap depth", MUTED, size=14)
+            st["depth"] = self.number(f"depth{i}", st["depth"], "%" if st["pct"] else self.unit,
+                                      1.0 if st["pct"] else unit_k, dec, half)
+            ig.same_line()
+            pct = self.seg("pct", [(False, "Length"), (True, "Share")], st["pct"], half)
+            if pct != st["pct"]:       # keep the flap the same size where the packet size is known
+                j = self.state_of(i - 1) if i else 0
+                size = self.run.states[j]["bbox"][fp.SIDES[st["side"]][0]] if self.run and j is not None else 0
+                if size:
+                    st["depth"] = round(100 * st["depth"] / size, 1) if pct else round(size * st["depth"] / 100, 1)
+                st["pct"] = pct
+        if k == "edge":
+            self.text("Gap between board edge and fold", MUTED, size=14)
+            st["gap"] = self.number(f"gap{i}", st["gap"], self.unit, unit_k, dec, half)
+        if k == "wrap":
+            st["axis"] = self.seg("axis", [("x", "Left and right"), ("y", "Front and back")], st["axis"])
+            st["method"] = self.seg("method", [("fold", "Fold flaps over"), ("roll", "Roll the board")], st["method"])
+        if k == "line":
+            self.text("Draw the line on the top view, or type two points.", MUTED, size=14)
+            if st["a"] is not None:
+                q = (full - 3 * ig.get_style().item_spacing.x) / 4
+                for n, key in enumerate("ab"):
+                    for ax in (0, 1):
+                        if n or ax:
+                            ig.same_line()
+                        v = self.number(f"pt{i}{key}{ax}", st[key][ax], "", unit_k, dec, q)
+                        if v != st[key][ax]:
+                            st[key] = [v if a == ax else st[key][a] for a in (0, 1)]
+                if self.button("Move the other side instead"):
+                    st["flip"] = "R" if st["flip"] == "L" else "L"
+        if "times" in st:
+            ig.align_text_to_frame_padding()
+            self.text("Repeat", MUTED, size=14, wrap=False)
+            ig.same_line()
+            if self.button(" - ", enabled=st["times"] > 1):
+                st["times"] -= 1
+            ig.same_line()
+            self.text(str(st["times"]), INK, self.f_num, wrap=False)
+            ig.same_line()
+            if self.button(" + ", enabled=st["times"] < 20):
+                st["times"] += 1
+        if k == "board":
+            self.text("Drag the board on the top view, or type its position above.", MUTED, size=14)
+        if json.dumps(st) != old:
+            self.changed()
+        n = len(self.plan["steps"])
+        w = (full - 3 * ig.get_style().item_spacing.x) / 4
+        if self.button("Up", enabled=i > 0, w=w):
+            self.move(i, i - 1)
+        ig.same_line()
+        if self.button("Down", enabled=i < n - 1, w=w):
+            self.move(i, i + 1)
+        ig.same_line()
+        if self.button("Copy", enabled=k != "board", w=w, tip="Add the same fold again after this one"):
+            self.plan["steps"].insert(i + 1, copy.deepcopy(st))
+            self.sel = i + 1
+            self.changed()
+        ig.same_line()
+        if self.button("Remove", w=w):
+            self.remove(i)
+
+    def ui_cloth(self):
+        ig, c = self.ig, self.plan["cloth"]
+        old = json.dumps(c)
+        self.text("Method", MUTED, size=14)
+        c["model"] = self.seg("model", [("cad", "Exact fold"), ("cloth", "Cloth-like")], c["model"])
+        self.text("Exact fold treats the cloth as sheet metal. Cloth-like also separates overlapping layers and "
+                  "squashes them under a press.", MUTED, size=14)
+        w = ig.get_content_region_avail().x * 0.36
+        rows = [("loft", "Layer looseness (1 = pressed)", "", 2), ("bend", "Fold edge roundness (0 = crease)", "", 2)]
+        if c["model"] == "cloth":
+            rows += [("press_kpa", "Press", "kPa", 1), ("loft_free", "Loose / pressed thickness", "", 2)]
+        for key, label, unit, dec in rows:
+            c[key] = self.number(f"cloth{key}", c[key], unit, 1.0, dec, w)
+            ig.same_line()
+            self.text(label, INK, wrap=False)
+        opts = [(0.0, f"Automatic ({fp.auto_res(self.plan['sheet']['w'], self.plan['sheet']['l']):g} mm)")] + \
+               [(r, f"{r:g} mm") for r in (1.0, 2.0, 2.5, 5.0, 10.0)]
+        ig.set_next_item_width(w)
+        if ig.begin_combo("##res", dict(opts).get(c["res"], f"{c['res']:g} mm")):
+            for r, label in opts:
+                if ig.selectable(label, r == c["res"])[0]:
+                    c["res"] = r
+            ig.end_combo()
+        ig.same_line()
+        self.text("Precision", INK, wrap=False)
+        if json.dumps(c) != old:
+            self.changed()
+
+    # ---------------------------------------------------------------- right: result, top view, methods
+    def ui_result(self):
+        ig, s = self.ig, self.s
+        self.heading("Finished size")
+        r = self.run
+        if r is None:
+            self.text("Preparing the fold engine. The first start takes up to a minute.", MUTED)
+            return
+        if r.error:
+            i, msg = r.error
+            self.text(f"Stopped at step {i + 1}" if i >= 0 else "Check the inputs", RED, self.f_bold)
+            self.text(msg, RED)
+            if i >= 0 and self.sel != i and self.button("Go to this step"):
+                self.select(i)
+        elif r.bbox:
+            dim = MUTED if self.busy() else ORANGE
+            for name, v in zip(("Width", "Length", "Height"), r.bbox):
+                y = ig.get_cursor_pos_y()
+                ig.set_cursor_pos_y(y + 12 * s)
+                self.text(name, MUTED, wrap=False)
+                ig.same_line(84 * s)
+                ig.set_cursor_pos_y(y)
+                self.text(self.exact(v), dim, self.f_num, 32, wrap=False)
+            litres = r.bbox[0] * r.bbox[1] * r.bbox[2] / 1e6
+            folds = sum(q["rec"] is not None for q in r.states)
+            self.text(f"{folds} fold{'s' * (folds != 1)}, {litres:.2f} litres", MUTED, wrap=False)
+            self.right(88 * s)
+            if self.button("Copy size", w=88 * s):
+                ig.set_clipboard_text(self.size(r.bbox))
+                self.say("Size copied")
+            for what, v, g in fp.rounding_notes(self.plan):
+                self.text(f"Folded with {what} {self.fmt(g)} instead of {self.fmt(v)}. "
+                          "A finer precision avoids this.", MUTED, size=14)
+        ig.dummy((0, 6 * s))
+        if r.states:
+            self.ui_top_view()
+            ig.dummy((0, 6 * s))
+        if r.ok:
+            self.ui_methods()
+
+    def ui_top_view(self):
+        """The packet from above. Shows the fold line of the selected state on the packet BEFORE that fold.
+        Drag the board to place it, drag a flap's fold line, or draw a new line."""
+        ig, s, r = self.ig, self.s, self.run
+        cur = r.states[self.view_i]
+        failed = r.error is not None and self.sel == r.error[0]
+        step = self.sel if failed else cur["step"]
+        st = self.plan["steps"][step] if 0 <= step < len(self.plan["steps"]) else None
+        rec = None if failed else cur["rec"]
+        kind = st["kind"] if st else None
+        base = r.states[self.view_i - 1] if rec else cur
+        self.heading("Top view")
+        hint = {"board": "Drag the board to place it.", "line": "Drag to draw the fold line. Shift keeps to 15\u00b0.",
+                "flap": "Drag the fold line to change the flap."}.get(kind) if self.sel is not None else None
+        self.text(hint or ("Before this fold. The shaded side moves." if rec else "Blue shows the board."), MUTED, size=14)
+        W = ig.get_content_region_avail().x
+        x0, x1, y0, y1, _ = base["bbox_extents_mm"]
+        m = 0.10 * max(x1 - x0, y1 - y0)
+        v = (x0 - m, x1 + m, y0 - m, y1 + m)
+        Hc = W * 0.92
+        k = min(W / (v[1] - v[0]), Hc / (v[3] - v[2]))
+        o = ig.get_cursor_screen_pos()
+        cx, cy = o.x + W / 2, o.y + Hc / 2
+        mx, my = (v[0] + v[1]) / 2, (v[2] + v[3]) / 2
+
+        def scr(q):
+            return ig.ImVec2(cx + (q[0] - mx) * k, cy - (q[1] - my) * k)
+
+        def rect(q, col, **kw):
+            a, b = scr((q[0], q[3])), scr((q[1], q[2]))      # whole pixels, so neighbours meet without a seam
+            dl.add_rect_filled((round(a.x), round(a.y)), (round(b.x), round(b.y)), col, **kw)
+        ig.invisible_button("##top", (W, Hc))
+        mp = ig.get_io().mouse_pos
+        mouse = [mx + (mp.x - cx) / k, my - (mp.y - cy) / k]
+        live = self.sel is not None and kind in ("board", "line", "flap") and not self.busy()
+        if ig.is_item_hovered() and live:
+            ig.set_mouse_cursor(ig.MouseCursor_.hand)
+        if ig.is_item_activated() and live:
+            b = self.plan["board"]
+            self.drag = {"kind": kind, "from": mouse, "step": step, "off": (b["dx"], b["dy"])}
+        d = self.drag
+        snap = r.params.res
+        if d and d["step"] == step and st:
+            if kind == "board":
+                b = self.plan["board"]
+                bw, bl = fp.board_size(self.plan)
+                e = r.states[self.view_i - 1]["bbox_extents_mm"] if not failed else cur["bbox_extents_mm"]
+                for key, ax, size, lo, hi in (("dx", 0, bw, e[0], e[1]), ("dy", 1, bl, e[2], e[3])):
+                    lim = max(0.0, (hi - lo - size) / 2)
+                    b[key] = float(np.clip(round((d["off"][ax] + mouse[ax] - d["from"][ax]) / snap) * snap, -lim, lim))
+                c0, c1 = (e[0] + e[1]) / 2 + b["dx"], (e[2] + e[3]) / 2 + b["dy"]
+                d["rect"] = (c0 - bw / 2, c0 + bw / 2, c1 - bl / 2, c1 + bl / 2)
+            elif kind == "line":
+                a, q = d["from"], mouse
+                vec = np.subtract(q, a)
+                if ig.get_io().key_shift:
+                    ang = math.radians(15 * round(math.degrees(math.atan2(vec[1], vec[0])) / 15))
+                    vec = np.array([math.cos(ang), math.sin(ang)]) * np.hypot(*vec)
+                if np.hypot(*vec) * k > 8 * s:
+                    st["a"], st["b"] = [round(t, 1) for t in a], [round(float(t), 1) for t in np.add(a, vec)]
+                    nl, nr = flip_side_counts(base["pos"][:, :2], st)
+                    st["flip"] = "L" if 0 < nl <= nr or nr == 0 else "R"      # the smaller part moves
+            else:
+                axis, far = fp.SIDES[st["side"]]
+                lo, hi = (x0, x1) if axis == 0 else (y0, y1)
+                depth = float(np.clip(hi - mouse[axis] if far else mouse[axis] - lo, snap, hi - lo - snap))
+                st["depth"] = round(100 * depth / (hi - lo), 1) if st["pct"] else round(depth / snap) * snap
+                pos = hi - depth if far else lo + depth
+                rec = {"axis": axis, "pos": pos, "far": far}
+        # draw
+        dl = ig.get_window_draw_list()
+        dl.add_rect_filled(o, (o.x + W, o.y + Hc), self.c("#DCE3E9"), 4 * s)
+        dl.push_clip_rect(o, (o.x + W, o.y + Hc), True)
+        cloth, board = top_view(base, r.params.res)
+        for q in cloth:
+            g = 1.0 - 0.30 * q[4]
+            rect(q, ig.color_convert_float4_to_u32(ig.ImVec4(g, g, min(1.0, g + 0.02), 1)))
+        if d and d.get("rect"):
+            rect(d["rect"], self.c(BLUE, 0.75))
+        else:
+            for q in board:
+                rect(q, self.c(BLUE, 0.75 if kind == "board" and not rec else 0.35))
+        dl.add_rect(scr((x0, y1)), scr((x1, y0)), self.c(ORANGE), 0.0, 1.5 * s)
+        line = None
+        if kind == "line" and st["a"] is not None and (rec or failed or d):
+            line = {"a": st["a"], "b": st["b"], "flip": st["flip"]}
+        elif rec and "axis" in rec:
+            ax, far = rec["axis"], rec["far"]
+            line = {"a": [rec["pos"], y0], "b": [rec["pos"], y1], "flip": "R" if far else "L"} if ax == 0 else \
+                {"a": [x0, rec["pos"]], "b": [x1, rec["pos"]], "flip": "L" if far else "R"}
+        if line and np.hypot(*np.subtract(line["a"], line["b"])) > 1e-6:
+            a, u, n, _ = line_frame(line)
+            poly = _clip_halfplane([np.array(q) for q in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))], a, n)
+            if len(poly) >= 3:
+                dl.add_convex_poly_filled([scr(q) for q in poly], self.c(MAGENTA, 0.20))
+            cut = _clip_line_to_rect(a, u, v)
+            if cut:
+                dl.add_line(scr(cut[0]), scr(cut[1]), self.c(MAGENTA), 2.5 * s)
+        fs = 13 * s
+        for t, x, y in (("Back", 0.5, 0.0), ("Front", 0.5, 1.0), ("Left", 0.0, 0.5), ("Right", 1.0, 0.5)):
+            z = self.measure(self.f_body, fs, t)
+            dl.add_text(self.f_body, fs, (o.x + 5 * s + x * (W - z.x - 10 * s), o.y + 2 * s + y * (Hc - z.y - 4 * s)),
+                        self.c(MUTED), t)
+        dl.pop_clip_rect()
+        if d and not ig.is_item_active():
+            self.drag = None
+            self.changed()
+
+    def ui_methods(self):
+        ig, s = self.ig, self.s
+        self.heading("Compare methods")
+        running = self.job is not None
+        if not self.job_rows and not running:
+            self.text("Fold the same plan three ways: exact, cloth-like and with Newton cloth physics. "
+                      "Takes one to two minutes. Changing the plan cancels it.", MUTED, size=14)
+        for m, name in fp.MODEL_NAMES.items():
+            row = self.job_rows.get(m)
+            if row is None:
+                if running:
+                    self.text(f"{name}: calculating, {time.time() - self.job_t0:.0f} s", MUTED)
+                    break
+                continue
+            self.text(name, INK, self.f_bold, wrap=False)
+            if "error" in row:
+                self.text(row["error"], RED, size=14)
+                continue
+            on = bool(self.shown and self.shown[0] == m)
+            self.right(70 * s)
+            if self.button(("Hide" if on else "Show") + f"##{m}", w=70 * s):
+                self.shown, self.redraw = None, True
+                if not on:
+                    self.show_model(m)
+            self.text(self.size(row["bbox"]) + (f"\n{row['note']}" if row.get("note") else ""), MUTED, size=14)
+        if running:
+            if self.button("Cancel"):
+                self.stop_job()
+        elif self.button("Compare again" if self.job_rows else "Compare methods", enabled=not self.busy()):
+            self.start_job()
+
+    # ---------------------------------------------------------------- centre
+    def ui_views(self):
+        ig, s = self.ig, self.s
+        v = self.seg("view", [("iso", "3D"), ("top", "Top"), ("front", "Front"), ("side", "Side")], None, 236 * s)
+        if v:
+            self.frame(v)
+        ig.same_line(0, 10 * s)
+        if self.button("Solid cloth" if self.see else "See through", tip="Show the board inside the packet"):
+            self.see, self.redraw = not self.see, True
+
+    def ui_strip(self):
+        """Every state in order: flat sheet, board, each fold. Click one to look at it."""
+        ig, s, r = self.ig, self.s, self.run
+        w, h = 124 * s, 60 * s
+        for i, st in enumerate(r.states):
+            if i:
+                ig.same_line(0, 6 * s)
+            p = ig.get_cursor_screen_pos()
+            if ig.invisible_button(f"##st{i}", (w, h)):
+                self.sel = st["step"] if st["step"] >= 0 else None
+                self.vi, self.shown, self.redraw = i, None, True
+                if i == len(r.states) - 1 and r.ok:
+                    self.sel = self.vi = None
+            on = i == self.view_i and not self.shown
+            hov = ig.is_item_hovered()
+            dl = ig.get_window_draw_list()
+            dl.add_rect_filled(p, (p.x + w, p.y + h), self.c(ACTION if on else TINT if hov else FIELD), 4 * s)
+            dl.add_rect(p, (p.x + w, p.y + h), self.c(ACTION if on else LINE), 4 * s, s)
+            last = i == len(r.states) - 1 and r.ok
+            kind = r.plan["steps"][st["step"]]["kind"] if st["step"] >= 0 else None
+            n = sum(q["step"] == st["step"] for q in r.states[:i + 1])
+            many = sum(q["step"] == st["step"] for q in r.states) > 1
+            title = "Flat sheet" if i == 0 else "Finished" if last else \
+                "Board placed" if kind == "board" else f"Step {st['step'] + 1}" + (f", fold {n}" if many else "")
+            b = st["bbox"]
+            fg, fg2 = (FIELD, "#D5E0EA") if on else (INK, MUTED)
+            dl.add_text(self.f_bold, 15 * s, (p.x + 9 * s, p.y + 5 * s), self.c(fg), title)
+            dl.add_text(self.f_num, 14 * s, (p.x + 9 * s, p.y + 24 * s), self.c(fg2),
+                        f"{self.num(b[0], 0 if self.unit == 'mm' else 1)} \u00d7 "
+                        f"{self.num(b[1], 0 if self.unit == 'mm' else 1)}")
+            dl.add_text(self.f_num, 14 * s, (p.x + 9 * s, p.y + 40 * s), self.c(fg2), f"H {self.fmt(b[2])}")
+            if on and self.scroll_to is not st:
+                self.scroll_to = st
+                ig.set_scroll_here_x(0.5)
+
+
+def loop(app: App, until=None):
+    t = 0.0
+    while app.v.is_running() and not (until and until()):
+        app.tick()
+        app.draw_scene()
+        app.v.begin_frame(t)
+        app.v.end_frame()
+        t += 1 / 60
+
+
+def grab(app: App):
+    """The whole window, UI included, as an (h, w, 3) array."""
+    return app.v.get_frame(render_ui=True).numpy()
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Fold Planner: finished size of a folded sheet before it is made.")
+    ap.add_argument("plan", nargs="?", help="plan .json to open (default: the reference video fold)")
+    ap.add_argument("--screenshot", help="save the window to this PNG and exit")
+    ap.add_argument("--state", type=int, default=-1, help="state to show in the screenshot (0 = flat sheet)")
+    ap.add_argument("--width", type=int, default=1600)
+    ap.add_argument("--height", type=int, default=900)
+    a = ap.parse_args(argv)
+    try:
+        plan = fp.load_plan(a.plan) if a.plan else fp.default_plan()
+    except fp.PlanError as ex:
+        print(ex, file=sys.stderr)
+        return 2
+    import newton.viewer as nv
+    viewer = nv.ViewerGL(width=a.width, height=a.height, vsync=True)
+    app = App(viewer, fp.normalise(plan), a.plan)
+    app.setup_ui()
+    if a.screenshot:
+        viewer.renderer.window.set_visible(False)
+        loop(app, lambda: not app.busy())
+        n = len(app.run.states)
+        if a.state >= 0 or a.state < -1:
+            app.vi = a.state % n
+            app.sel = max(app.run.states[app.vi]["step"], 0) if app.vi else None
+            app.redraw = True
+        left = [6]
+
+        def few():
+            left[0] -= 1
+            return left[0] < 0
+        loop(app, few)
+        from PIL import Image
+        Image.fromarray(grab(app)).save(a.screenshot)
+        print("wrote", os.path.abspath(a.screenshot))
+    else:
+        viewer.renderer.window.maximize()
+        loop(app)
+    app.stop_job()
+    viewer.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

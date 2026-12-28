@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Checks for the editable fold sequence (fold_plan.py).  python foldbbox/test_fold_plan.py [name part ...]"""
+import copy
+import json
+import os
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fold_plan as fp  # noqa: E402
+from fold_bbox import Params  # noqa: E402
+from fold_line import LineFold  # noqa: E402
+from fold_warp import simulate_states  # noqa: E402
+
+
+def plan(steps, sheet=(1000, 800, 1.0), board=(200, 300, 2.0), bend=0.0, res=10.0, **board_kw):
+    d = fp.default_plan()
+    d["sheet"] = dict(zip("wlt", map(float, sheet)))
+    d["board"].update(dict(zip("wlt", map(float, board))), **board_kw)
+    d["cloth"].update(bend=bend, res=res)
+    d["steps"] = [s if isinstance(s, dict) else {"kind": s} for s in steps]
+    return fp.normalise(d)
+
+
+def run(*a, **k):
+    return fp.PlanRun(plan(*a, **k)).finish()
+
+
+def fails(r, step, text):
+    assert r.error and r.error[0] == step and text in r.error[1], r.error
+
+
+def near(got, want, tol=0.05):
+    assert np.allclose(got, want, atol=tol), (got, want)
+
+
+def free_at_once(pl):
+    """The same plan with every fold done by the free-line engine."""
+    r = fp.PlanRun(pl)
+    r.advance()
+    pk = r.packet
+    pk.free = LineFold(pk.grid.state(), pk.grid.shape, pk.p)
+    return r.finish()
+
+
+def test_reference_plan_equals_the_original_engine_after_every_fold():
+    r = fp.PlanRun(fp.default_plan()).finish()
+    S = simulate_states(Params(), all_stages=True)
+    assert r.ok
+    old = [s["bbox_extents_mm"] for s in S["stages"]]
+    new = [s["bbox_extents_mm"] for s in r.states[2:]]      # after flat sheet + first halving = board placed
+    assert len(old) == len(new)
+    for a, b in zip(old, new):
+        near(a, b, 1e-4)
+
+
+def test_cloth_like_finish_equals_the_original_engine():
+    pl = fp.default_plan()
+    pl["cloth"]["model"] = "cloth"
+    r = fp.PlanRun(pl).finish()
+    near(r.states[-1]["bbox_extents_mm"], simulate_states(Params(model="cloth"))["end"]["bbox_extents_mm"], 1e-3)
+    assert r.states[-1]["collision"]["fixed"] and len(r.states) == 11
+
+
+def test_hand_computed_sharp_folds():
+    r = run([{"kind": "half", "side": "right"}, {"kind": "half", "side": "front"}, "board"])
+    near([s["bbox"] for s in r.states], [(1000, 800, 1), (500, 800, 2), (500, 400, 4), (500, 400, 6)])
+    r = run([{"kind": "flap", "side": "left", "depth": 250}, {"kind": "flap", "side": "back", "depth": 25, "pct": True}])
+    near([s["bbox"] for s in r.states][1:], [(750, 800, 2), (750, 600, 4)])
+    r = run(["board", {"kind": "edge", "side": "right", "gap": 50}])
+    near(r.bbox, (650, 800, 4))        # board 400..600, line at 650; flap 350 wide lies 300..650 over the board
+
+
+def test_repeat_equals_separate_steps():
+    f = {"kind": "flap", "side": "left", "depth": 100}
+    near(run([dict(f, times=3)]).bbox, run([f, f, f]).bbox)
+    near(run([dict(f, times=3)]).bbox, (700, 800, 4))    # rolled up: 1 + 3 layers on the last 100 mm
+
+
+def test_roll_keeps_the_board_wrapped():
+    r = run(["board", {"kind": "roll", "side": "back"}])
+    assert r.states[-1]["rec"]["board"] == "rolls"
+    z = r.states[-1]["board_pos"][:, 2]
+    near([z.min(), z.max()], [2.0, 2.0])                 # cloth, board, cloth: the board turned over with it
+    near(r.bbox[2], 4.0)
+
+
+def test_board_is_level_on_uneven_cloth():
+    for extra in ([], [{"kind": "line", "a": [450, 60], "b": [510, 0], "flip": "R"}]):   # grid / free engine
+        r = run([{"kind": "flap", "side": "left", "depth": 450}] + extra + ["board"], dx=-150)
+        assert r.ok, r.error
+        assert np.ptp(r.states[-1]["board_pos"][:, 2]) < 1e-4
+        near(r.bbox[2], 4.0)                             # 2 layers + board
+
+
+def test_free_engine_agrees_with_grid_engine():
+    for bend in (0.0, 1.0):
+        steps = ["board", {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "y", "method": "roll"},
+                 {"kind": "half", "side": "back"}]
+        pl = plan(steps, sheet=(1000, 1500, 0.4), bend=bend, res=5.0)
+        a, b = fp.PlanRun(pl).finish(), free_at_once(pl)
+        assert a.ok and b.ok and len(a.states) == len(b.states), (a.error, b.error)
+        for s, t in zip(a.states, b.states):
+            near(s["bbox"], t["bbox"], 5.0 if bend else 0.05)    # bends: the grid engine rounds to whole cells
+
+
+def test_any_angle_then_axis_folds():
+    r = run(["board", {"kind": "line", "a": [900, 800], "b": [1000, 700], "flip": "L"}, {"kind": "half", "side": "right"}],
+            res=5.0)
+    assert r.ok, r.error
+    assert r.states[2]["rec"]["flip"] == "L"
+    near(r.states[2]["bbox"][:2], (1000, 800), 5.1)      # one corner folded in: the outline box stays
+    near(r.bbox[0], 500, 5.1)
+    new = run(["board", "line"])                         # a new line starts on the corner
+    assert new.ok and new.plan["steps"][1]["a"], new.error
+
+
+def test_messages_name_the_step_and_keep_earlier_states():
+    r = run([{"kind": "edge", "side": "left"}, "board"])
+    fails(r, 0, "after 'Place the board'")
+    assert len(r.states) == 1
+    fails(run(["board", "board"]), -1, "only be placed once")
+    fails(run(["board"], board=(1200, 300, 2)), 0, "only 1000 mm")
+    fails(run(["board"], dx=500), 0, "over the right edge")
+    fails(run(["board", {"kind": "half", "side": "right"}], foldable=False), 1, "rigid")
+    fails(run(["board", {"kind": "flap", "side": "left", "depth": 1000}]), 1, "deeper")
+    fails(run(["board", {"kind": "line", "a": [0, 900], "b": [900, 900], "flip": "L"}]), 1, "does not cross")
+    fails(run(["board", {"kind": "line", "a": [5, 5], "b": [5, 5], "flip": "L"}]), 1, "same")
+    fails(run([], sheet=(0, 800, 1)), -1, "Sheet width")
+    r = run(["board", {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "x", "method": "fold"}])
+    fails(r, 2, "nothing to wrap")
+    assert len(r.states) >= 3
+
+
+def test_board_is_turned_and_rounding_is_reported():
+    near(run(["board"], board=(200, 300, 2), turned=True).states[-1]["board_shape"], (30, 20))
+    n = fp.rounding_notes(plan([], board=(203, 300, 2)))
+    assert n == [("board width", 203.0, 200.0)], n
+    assert fp.auto_res(2280, 2540) == 5.0 and fp.auto_res(450, 450) == 1.0
+
+
+def test_files_round_trip_and_bad_files_are_refused():
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "p.json")
+        p = plan(["board", {"kind": "line", "a": [1, 2], "b": [3, 4], "flip": "R"}, {"kind": "roll", "side": "left"}])
+        fp.save_plan(p, f)
+        assert fp.load_plan(f) == p
+        for bad in ("[]", "{", '{"steps":[{"kind":"spin"}]}', '{"steps":[{"kind":"half","side":"up"}]}',
+                    '{"steps":[{"kind":"line","a":["x",1],"b":[0,0]}]}', '{"steps":[],"sheet":{"w":"wide"}}',
+                    '{"steps":[],"sheet":[1]}'):
+            open(f, "w").write(bad)
+            try:
+                fp.load_plan(f)
+            except fp.PlanError:
+                continue
+            raise AssertionError(f"accepted {bad}")
+    old = copy.deepcopy(fp.default_plan())
+    del old["cloth"], old["board"]["foldable"]
+    assert fp.normalise(old) == fp.normalise(fp.default_plan())
+
+
+def test_every_template_folds():
+    for name, steps in fp.TEMPLATES.items():
+        r = fp.PlanRun(dict(fp.default_plan(), steps=copy.deepcopy(steps))).finish()
+        assert r.ok, (name, r.error)
+        json.dumps(r.summary())
+        print("   ", name, [round(v, 1) for v in r.bbox])
+
+
+if __name__ == "__main__":
+    want, bad = sys.argv[1:], 0
+    for n, f in list(globals().items()):
+        if n.startswith("test_") and (not want or any(w in n for w in want)):
+            try:
+                f()
+                print("ok", n)
+            except Exception as ex:
+                bad += 1
+                print("FAIL", n, type(ex).__name__, ex)
+    sys.exit(bad)

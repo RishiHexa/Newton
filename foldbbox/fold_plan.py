@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""
+fold_plan.py - an editable fold SEQUENCE (plan) and the runner that turns it into sizes.
+
+A plan is plain data (JSON): the sheet, the board and a list of steps, in the order a person does them.
+The geometry comes from the existing Warp engines, which are not modified:
+  fold_warp.WarpFold  for folds parallel to the sheet's edges
+  fold_line.LineFold  from the first angled fold onwards (same fold rules, any angle)
+
+Directions, seen from above: left/right = x (sheet width), front/back = y (sheet length, front = y 0).
+A side always names the material that MOVES: "right" = the right-hand part is folded over to the left.
+
+Steps
+  {"kind": "board"}                                              put the board on the cloth (exactly once)
+  {"kind": "half", "side": "right"}                              fold the whole packet in half
+  {"kind": "edge", "side": "left", "gap": 0}                     fold what sticks out past the board edge over it
+  {"kind": "flap", "side": "left", "depth": 300, "pct": false}   fold a flap of this depth (mm, or % of the size)
+  {"kind": "roll", "side": "back"}                               turn the board over, wrapped, towards a side
+  {"kind": "wrap", "axis": "x", "method": "fold"|"roll"}         repeat until nothing sticks out past the board
+  {"kind": "line", "a": [x, y], "b": [x, y], "flip": "L"|"R"}    fold along any line (mm, table coordinates)
+half, edge, flap and roll take "times" (default 1).
+
+    python foldbbox/fold_plan.py plans/reference-video.json            # size after every fold
+    python foldbbox/fold_plan.py plan.json --json
+    python foldbbox/fold_plan.py plan.json --compare out_dir           # all three models (1 to 2 min)
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import warp as wp
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fold_bbox import Params  # noqa: E402
+from fold_line import LineFold, k_line_hinge, line_frame, sample  # noqa: E402
+from fold_warp import WarpFold  # noqa: E402
+
+SIDES = {"left": (0, False), "right": (0, True), "front": (1, False), "back": (1, True)}   # axis, far side?
+OPPOSITE = {"left": "right", "right": "left", "front": "back", "back": "front"}
+KINDS = ("board", "half", "edge", "flap", "roll", "wrap", "line")
+MAX_CELLS = 1_600_000
+MAX_FOLDS = 60
+
+
+class PlanError(ValueError):
+    """A plan that cannot be folded. The message is written for the person using the app."""
+
+
+# ------------------------------------------------------------------ plan data
+def default_plan() -> dict:
+    """The fold in the reference video, as a sequence."""
+    return {
+        "name": "Reference video",
+        "sheet": {"w": 2280.0, "l": 2540.0, "t": 0.35},
+        "board": {"w": 225.0, "l": 420.0, "t": 2.0, "dx": 0.0, "dy": 0.0, "turned": False, "foldable": True},
+        "cloth": {"model": "cad", "loft": 1.0, "bend": 1.0, "press_kpa": 3.0, "loft_free": 2.0, "res": 0.0},
+        "steps": [{"kind": "half", "side": "right"}, {"kind": "board"},
+                  {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "y", "method": "roll"},
+                  {"kind": "half", "side": "back"}],
+    }
+
+
+TEMPLATES = {
+    "Reference video": default_plan()["steps"],
+    "Wrap the board, no rolling": [{"kind": "board"}, {"kind": "wrap", "axis": "x", "method": "fold"},
+                                   {"kind": "wrap", "axis": "y", "method": "fold"}],
+    "Quarter, then wrap": [{"kind": "half", "side": "right"}, {"kind": "half", "side": "back"}, {"kind": "board"},
+                           {"kind": "wrap", "axis": "x", "method": "fold"},
+                           {"kind": "wrap", "axis": "y", "method": "roll"}],
+    "Board only (start from scratch)": [{"kind": "board"}],
+}
+
+
+def new_step(kind: str) -> dict:
+    return copy.deepcopy({
+        "board": {"kind": "board"},
+        "half": {"kind": "half", "side": "right", "times": 1},
+        "edge": {"kind": "edge", "side": "right", "gap": 0.0, "times": 1},
+        "flap": {"kind": "flap", "side": "right", "depth": 300.0, "pct": False, "times": 1},
+        "roll": {"kind": "roll", "side": "back", "times": 1},
+        "wrap": {"kind": "wrap", "axis": "x", "method": "fold"},
+        "line": {"kind": "line", "a": None, "b": None, "flip": "L"},   # None: a corner of the packet, set on run
+    }[kind])
+
+
+def _num(d: dict, key: str, what: str, lo: float, strict: bool = True) -> float:
+    try:
+        v = float(d[key])
+    except (TypeError, ValueError):
+        raise PlanError(f"{what} must be a number.") from None
+    if not math.isfinite(v) or v < lo or (strict and v == lo):
+        raise PlanError(f"{what} must be {'more than' if strict else 'at least'} {lo:g}.")
+    return v
+
+
+def normalise(d: dict) -> dict:
+    """Fill in defaults and check types, so a hand-edited or older file cannot break the app."""
+    if not isinstance(d, dict) or not isinstance(d.get("steps"), list):
+        raise PlanError("This file is not a fold plan (no list of steps).")
+    base = default_plan()
+    out = {"name": str(d.get("name") or "Untitled plan")}
+    for sec in ("sheet", "board", "cloth"):
+        got = d.get(sec) or {}
+        if not isinstance(got, dict):
+            raise PlanError(f"'{sec}' in this file is not readable.")
+        out[sec] = {k: got.get(k, v) for k, v in base[sec].items()}
+        for k, v in base[sec].items():
+            if isinstance(v, bool):
+                out[sec][k] = bool(out[sec][k])
+            elif isinstance(v, float):
+                out[sec][k] = _num(out[sec], k, f"{sec} {k}", -math.inf)
+    if out["cloth"]["model"] not in ("cad", "cloth"):
+        out["cloth"]["model"] = "cad"
+    out["steps"] = []
+    for i, s in enumerate(d["steps"], 1):
+        if not isinstance(s, dict) or s.get("kind") not in KINDS:
+            raise PlanError(f"Step {i} in this file has an unknown kind.")
+        t = new_step(s["kind"])
+        t.update({k: s[k] for k in t if k in s})
+        if "side" in t and t["side"] not in SIDES:
+            raise PlanError(f"Step {i}: unknown side '{t['side']}'.")
+        if t["kind"] == "wrap" and (t["axis"] not in ("x", "y") or t["method"] not in ("fold", "roll")):
+            raise PlanError(f"Step {i}: unknown wrap direction or method.")
+        if t["kind"] == "line":
+            for k in "ab":
+                q = t[k]
+                if q is not None:
+                    if not isinstance(q, (list, tuple)) or len(q) != 2:
+                        raise PlanError(f"Step {i}: a line point needs two numbers.")
+                    t[k] = [_num({"v": v}, "v", f"Step {i}: line point", -math.inf) for v in q]
+            if t["flip"] not in ("L", "R"):
+                raise PlanError(f"Step {i}: the side to flip must be L or R.")
+        if "times" in t:
+            t["times"] = int(np.clip(int(_num(t, "times", f"Step {i}: repeat", 0)), 1, 20))
+        for k in ("gap", "depth"):
+            if k in t:
+                t[k] = _num(t, k, f"Step {i}: {k}", -math.inf)
+        out["steps"].append(t)
+    return out
+
+
+def load_plan(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return normalise(json.load(f))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as ex:
+        raise PlanError(f"Could not read {os.path.basename(path)}: {ex}") from None
+
+
+def save_plan(plan: dict, path: str):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(dict(plan, format="fold-plan", version=1), f, indent=2)
+
+
+def auto_res(w: float, l_: float) -> float:
+    """Finest grid that still folds interactively. A bed sheet gets 5 mm, a napkin 1 mm."""
+    for r in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if (w / r) * (l_ / r) <= 260_000:
+            return r
+    return 20.0
+
+
+def plan_res(plan: dict) -> float:
+    return plan["cloth"]["res"] or auto_res(plan["sheet"]["w"], plan["sheet"]["l"])
+
+
+def board_size(plan: dict):
+    b = plan["board"]
+    return (b["l"], b["w"]) if b["turned"] else (b["w"], b["l"])
+
+
+def plan_params(plan: dict) -> Params:
+    s, b, c = plan["sheet"], plan["board"], plan["cloth"]
+    for d, k, what in ((s, "w", "Sheet width"), (s, "l", "Sheet length"), (s, "t", "Cloth thickness"),
+                       (b, "w", "Board width"), (b, "l", "Board length"), (b, "t", "Board thickness"),
+                       (c, "loft", "Layer looseness")):
+        _num(d, k, what, 0.0)
+    _num(c, "bend", "Fold edge roundness", 0.0, strict=False)
+    _num(c, "press_kpa", "Press", 0.0, strict=False)
+    _num(c, "loft_free", "Loose thickness", 1.0, strict=False)
+    res = plan_res(plan)
+    if not res > 0:
+        raise PlanError("Precision must be more than 0.")
+    if (s["w"] / res) * (s["l"] / res) > MAX_CELLS:
+        raise PlanError(f"A sheet this large needs a coarser precision than {res:g} mm. Set it to Automatic.")
+    if min(s["w"], s["l"]) < 4 * res:
+        raise PlanError(f"The sheet is too small for a precision of {res:g} mm. Set it to Automatic.")
+    bw, bl = board_size(plan)
+    return Params(sheet_w=s["w"], sheet_l=s["l"], cloth_t=s["t"], loft=c["loft"], board_w=bw, board_l=bl,
+                  board_t=b["t"], board_dx=b["dx"], board_dy=b["dy"], prefold="", order="", roll="", board_fold="",
+                  res=res, bend_factor=c["bend"], model=c["model"], press_kpa=c["press_kpa"],
+                  loft_free=c["loft_free"])
+
+
+def rounding_notes(plan: dict) -> list[tuple]:
+    """Sizes the grid cannot represent exactly: what was typed -> what is folded."""
+    r = plan_res(plan)
+    out = []
+    for sec, k, what in (("sheet", "w", "sheet width"), ("sheet", "l", "sheet length"), ("board", "w", "board width"),
+                         ("board", "l", "board length")):
+        v = plan[sec][k]
+        g = max(1, round(v / r)) * r
+        if abs(g - v) > 1e-6:
+            out.append((what, v, g))
+    return out
+
+
+# ------------------------------------------------------------------ one packet, two engines
+@wp.kernel
+def k_sample_max(R: wp.array2d(dtype=float), ox: float, oy: float, cell: float, q: wp.array(dtype=wp.vec2),
+                 out: wp.array(dtype=float)):
+    t = wp.tid()
+    wp.atomic_max(out, 0, sample(R, ox, oy, cell, q[t][0], q[t][1]))
+
+
+class Packet:
+    """The cloth and board during folding, in mm. Uses the grid engine until the first angled fold."""
+
+    def __init__(self, p: Params, foldable: bool, device=None):
+        self.p, self.foldable, self.device = p, foldable, device
+        self.grid = WarpFold(p, device)
+        self.free: LineFold | None = None
+        self._ext = None
+
+    @property
+    def tol(self) -> float:
+        """Cloth sticking out less than this counts as level with the edge. The free-line engine does not cut
+        cells at a fold, so a cell can overhang its fold line by a fraction of its size."""
+        return 1e-3 if self.free is None else self.p.res
+
+    @property
+    def has_board(self) -> bool:
+        return self.grid.has_board if self.free is None else self.free.nb > 0
+
+    def _free_ext(self):
+        if self._ext is None:
+            f, h = self.free, self.p.res
+            P, O, phi, flat = f.P.numpy()[:, :2], f.O.numpy(), f.phi.numpy(), f.flat.numpy() == 1
+            c = P - O
+            e = np.where(flat, 0.5 * h * (np.abs(np.cos(phi)) + np.abs(np.sin(phi))), 0.0)[:, None]
+            lo, hi = c - e, c + e
+
+            def box(sel):
+                return [(float(lo[sel, k].min()), float(hi[sel, k].max())) for k in (0, 1)]
+            idx = np.arange(f.n)
+            self._ext = box(flat if flat.any() else idx >= 0), (box(idx >= f.nc) if f.nb else None)
+        return self._ext
+
+    def ext(self, axis: int):
+        """(low, high) of the packet along an axis, without the rounded fold edges."""
+        if self.free is not None:
+            return self._free_ext()[0][axis]
+        lo, hi = self.grid.cell_extents()[axis]
+        return lo * self.p.res, hi * self.p.res
+
+    def board(self, axis: int):
+        if self.free is not None:
+            return self._free_ext()[1][axis]
+        b = self.grid.board_rect()
+        return b[2 * axis] * self.p.res, b[2 * axis + 1] * self.p.res
+
+    def place_board(self, dx: float, dy: float, bw: float, bl: float, fmt):
+        h = self.p.res
+        names = (("left", "right"), ("front", "back"))
+        rect = []
+        for axis, sz, off in ((0, bw, dx), (1, bl, dy)):
+            lo, hi = self.ext(axis)
+            n = max(1, round(sz / h))
+            a = round(((lo + hi) / h - n) / 2 + off / h) * h
+            b = a + n * h
+            if n * h > hi - lo + 1e-3:
+                raise PlanError(f"The board is {fmt(n * h)} across here, but the cloth is only {fmt(hi - lo)}. "
+                                "Use a smaller board, turn it, or place it before this fold.")
+            for over, side in ((lo - a, names[axis][0]), (b - hi, names[axis][1])):
+                if over > 1e-3:
+                    raise PlanError(f"The board hangs {fmt(over)} over the {side} edge of the cloth.")
+            rect.append((a, n))
+        if self.free is None:
+            g = self.grid
+            g.place_board()
+            zb = g.zb.numpy()     # a stiff board rests level on the highest layer under it
+            zb[g.nc:] = zb[g.nc:].max()
+            g.zb.assign(zb)
+            return
+        f, dev = self.free, self.free.dev
+        (ax, nx), (ay, ny) = rect
+        i, j = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
+        q = np.stack([ax + (i.ravel() + 0.5) * h, ay + (j.ravel() + 0.5) * h], 1).astype(np.float32)
+        R, ox, oy, cell = f._raster()
+        top = wp.zeros(1, dtype=float, device=dev)
+        wp.launch(k_sample_max, len(q), [R, ox, oy, float(cell), wp.array(q, dtype=wp.vec2, device=dev), top],
+                  device=dev)
+        n, bt = len(q), self.p.board_t
+        pts = np.concatenate([q, np.full((n, 1), float(top.numpy()[0]) + 0.5 * bt, np.float32)], 1)
+
+        def add(name, extra, dtype):
+            old = getattr(f, name).numpy()
+            setattr(f, name, wp.array(np.concatenate([old, extra.astype(old.dtype)]), dtype=dtype, device=dev))
+        add("P", pts, wp.vec3)
+        add("O", np.zeros((n, 2)), wp.vec2)
+        add("phi", np.zeros(n), float)
+        add("th", np.full(n, bt), float)
+        add("flat", np.ones(n), int)
+        f.nb, f.n, f.board_shape = n, f.n + n, (nx, ny)
+        self._ext = None
+
+    def _check_board(self, crosses: bool):
+        if crosses and not self.foldable:
+            raise PlanError("This fold runs across the board, and the board is set as rigid. "
+                            "Move the fold, or allow the board to fold.")
+
+    def fold_axis(self, axis: int, pos: float, far: bool, flush: bool = False):
+        """Fold the far (or near) part over the line axis = pos. flush: shift the line by half the cloth used
+        in the bend so both halves end level, the way a person squares a packet."""
+        lo, hi = self.ext(axis)
+        eps = 1e-3
+        if (far and hi <= pos + eps) or (not far and lo >= pos - eps):
+            raise PlanError("There is no cloth past this fold line, so nothing moves.")
+        if (far and lo >= pos - eps) or (not far and hi <= pos + eps):
+            raise PlanError("The whole packet is on the moving side. Move the fold line into the cloth.")
+        moves = crosses = False
+        if self.has_board:
+            b0, b1 = self.board(axis)
+            crosses = b0 < pos - eps and b1 > pos + eps
+            moves = (b1 > pos + eps) if far else (b0 < pos - eps)
+            self._check_board(crosses)
+        if self.free is None:
+            g, h = self.grid, self.p.res
+            k = int(round(pos / h))
+            if flush and not moves:
+                g._heights()
+                s = int(round(self.p.bend_factor * math.pi * g._hinge(axis, k) / 2.0 / h))
+                k += -(s // 2) if far else (s // 2)
+            n0 = len(g.folds)
+            g.fold(axis, k, ">" if far else "<", align=flush and moves)
+            if len(g.folds) == n0:
+                raise PlanError("There is no cloth past this fold line, so nothing moves.")
+            for e, n in zip(g.cell_extents(), g.shape):
+                if e[0] < -n or e[1] > 2 * n:
+                    raise PlanError("The packet has moved too far across the table. Fold back the other way.")
+            line = g.folds[-1]["line_mm"]
+            rec = {"axis": axis, "pos": float(line), "far": far, "board": g.folds[-1].get("board")}
+        else:
+            if flush:
+                s = self._free_bend(axis, pos)
+                pos += (0.5 if far == moves else -0.5) * s
+            rec = {"axis": axis, "pos": pos, "far": far}
+            a, b = ([pos, 0.0], [pos, 1000.0]) if axis == 0 else ([0.0, pos], [1000.0, pos])
+            rec["board"] = self.free.fold({"a": a, "b": b, "flip": "R" if (axis == 0) == far else "L"}).get("board")
+        self._ext = None
+        return rec
+
+    def _free_bend(self, axis: int, pos: float) -> float:
+        f = self.free
+        R, ox, oy, cell = f._raster()
+        D = wp.zeros(1, dtype=float, device=f.dev)
+        a, n = np.zeros(2), np.zeros(2)
+        a[axis], n[axis] = pos, 1.0
+        wp.launch(k_line_hinge, R.shape, [R, ox, oy, cell, wp.vec2(*map(float, a)), wp.vec2(*map(float, n)),
+                                          float(self.p.res), D], device=f.dev)
+        return self.p.bend_factor * math.pi * float(D.numpy()[0]) / 2.0
+
+    def fold_line(self, line: dict):
+        try:
+            a, _, n, _ = line_frame(line)
+        except ValueError:
+            raise PlanError("The two points of the line are the same. Draw the line again.") from None
+        if self.free is None:
+            self.free = LineFold(self.grid.state(), self.grid.shape, self.p, self.device)
+            self._ext = None
+        if self.has_board:
+            f = self.free
+            d = (f.P.numpy()[f.nc:, :2] - a) @ n
+            self._check_board(bool((d > 1e-3).any() and (d < -1e-3).any()))
+        try:
+            r = self.free.fold(line)
+        except ValueError:
+            raise PlanError("The line does not cross the packet. Draw it across the cloth.") from None
+        self._ext = None
+        return {"a": list(line["a"]), "b": list(line["b"]), "flip": line["flip"], "board": r.get("board")}
+
+    def state(self) -> dict:
+        return (self.grid if self.free is None else self.free).state()
+
+
+def corner_line(pk: Packet) -> dict:
+    """Starting position of a new angled fold: the back right corner, a quarter of the shorter side."""
+    (x0, x1), (y0, y1) = pk.ext(0), pk.ext(1)
+    d = 0.25 * min(x1 - x0, y1 - y0)
+    return {"a": [round(x1 - d, 1), round(y1, 1)], "b": [round(x1, 1), round(y1 - d, 1)], "flip": "L"}
+
+
+def step_folds(pk: Packet, s: dict):
+    """Carry out one step. Yields a record after every single fold."""
+    kind = s["kind"]
+    if kind in ("edge", "roll", "wrap") and not pk.has_board:
+        raise PlanError("This fold uses the board's edges. Move it after 'Place the board'.")
+    if kind == "line":
+        if s["a"] is None or s["b"] is None:
+            s.update(corner_line(pk))
+        yield pk.fold_line(s)
+        return
+    if kind == "wrap":
+        yield from _wrap(pk, "xy".index(s["axis"]), s["method"])
+        return
+    axis, far = SIDES[s["side"]]
+    for _ in range(int(s.get("times", 1))):
+        lo, hi = pk.ext(axis)
+        if kind == "half":
+            r = pk.p.res
+            mid = ((round(lo / r) + round(hi / r)) // 2) * r if pk.free is None else 0.5 * (lo + hi)
+            yield pk.fold_axis(axis, mid, far, flush=True)
+        elif kind == "flap":
+            if s["depth"] <= 0:
+                raise PlanError("The flap depth must be more than 0.")
+            d = s["depth"] * 0.01 * (hi - lo) if s["pct"] else s["depth"]
+            if d >= hi - lo:
+                raise PlanError("The flap is deeper than the packet. Use a smaller depth.")
+            yield pk.fold_axis(axis, hi - d if far else lo + d, far)
+        elif kind == "edge":
+            b = pk.board(axis)
+            pos = b[1] + s["gap"] if far else b[0] - s["gap"]
+            if (far and hi <= pos + pk.tol) or (not far and lo >= pos - pk.tol):
+                raise PlanError(f"No cloth sticks out past the {s['side']} edge of the board.")
+            yield pk.fold_axis(axis, pos, far)
+        elif kind == "roll":     # towards `side`: the hinge is that edge of the board, everything behind it turns
+            b = pk.board(axis)
+            pos = b[1] if far else b[0]
+            if (far and hi <= pos + pk.tol) or (not far and lo >= pos - pk.tol):
+                raise PlanError(f"There is no cloth on the {s['side']} side for the board to roll onto.")
+            yield pk.fold_axis(axis, pos, not far)
+
+
+def _wrap(pk: Packet, axis: int, method: str):
+    """Same rules as fold_to_board / roll_to_board in fold_bbox.py."""
+    eps, n = pk.tol, 0
+    if method == "roll":
+        (lo, hi), (b0, b1) = pk.ext(axis), pk.board(axis)
+        up = hi - b1 >= b0 - lo - eps
+        if up and lo < b0 - eps:
+            yield pk.fold_axis(axis, b0, False)
+            n += 1
+        elif not up and hi > b1 + eps:
+            yield pk.fold_axis(axis, b1, True)
+            n += 1
+        while n < MAX_FOLDS:
+            (lo, hi), (b0, b1) = pk.ext(axis), pk.board(axis)
+            L = b1 - b0
+            if up and hi > b1 + eps:
+                yield pk.fold_axis(axis, b1, not hi - b1 >= L - eps)
+            elif not up and lo < b0 - eps:
+                yield pk.fold_axis(axis, b0, b0 - lo >= L - eps)
+            else:
+                break
+            n += 1
+    b0, b1 = pk.board(axis)
+    while n < MAX_FOLDS:
+        lo, hi = pk.ext(axis)
+        if hi > b1 + eps:
+            yield pk.fold_axis(axis, b1, True)
+        elif lo < b0 - eps:
+            yield pk.fold_axis(axis, b0, False)
+        else:
+            break
+        n += 1
+    if n >= MAX_FOLDS:
+        raise PlanError(f"The board is too small for this much cloth: more than {MAX_FOLDS} folds are needed.")
+    if n == 0:
+        raise PlanError("Nothing sticks out past the board in this direction, so there is nothing to wrap.")
+
+
+# ------------------------------------------------------------------ runner
+def mm_text(v: float) -> str:
+    return f"{v:.0f} mm" if abs(v - round(v)) < 0.05 else f"{v:.1f} mm"
+
+
+class PlanRun:
+    """Runs a plan one fold at a time, so an app can stay responsive: call advance() until done.
+
+    states     flat sheet, then one entry per fold (and one for the board). Each is an engine state plus
+               "step" (index in plan["steps"], -1 = flat sheet), "bbox" (x, y, h) and "rec" (the fold line)
+    error      None, or (step index, message). Earlier states stay valid."""
+
+    def __init__(self, plan: dict, device=None, fmt=mm_text):
+        self.plan, self.fmt = copy.deepcopy(plan), fmt
+        self.states: list[dict] = []
+        self.error: tuple[int, str] | None = None
+        self.done, self.shape, self.params, self.packet = False, (0, 0), None, None
+        self._it = self._go(device)
+
+    def advance(self) -> bool:
+        """One fold further. False when finished."""
+        if self.done:
+            return False
+        try:
+            next(self._it)
+        except StopIteration:
+            self.done = True
+        except PlanError as ex:
+            self.error, self.done = (self._step, str(ex)), True
+        return not self.done
+
+    def finish(self) -> "PlanRun":
+        while self.advance():
+            pass
+        return self
+
+    @property
+    def ok(self) -> bool:
+        return self.done and self.error is None
+
+    @property
+    def bbox(self):
+        return self.states[-1]["bbox"] if self.states else None
+
+    def _push(self, rec, final: bool = False):
+        # cloth-like: the collision fix takes seconds, so only the finished packet gets it (stages: check only)
+        self.packet.grid.max_fix_iter = 60 if final else 0
+        st = self.packet.state()
+        x0, x1, y0, y1, h = st["bbox_extents_mm"]
+        st.update(step=self._step, rec=rec, bbox=(x1 - x0, y1 - y0, h))
+        self.states.append(st)
+
+    def _go(self, device):
+        self._step = -1
+        p = self.params = plan_params(self.plan)
+        n_board = sum(s["kind"] == "board" for s in self.plan["steps"])
+        if n_board > 1:
+            raise PlanError("The board can only be placed once. Remove the extra 'Place the board' step.")
+        pk = self.packet = Packet(p, self.plan["board"]["foldable"], device)
+        self.shape = pk.grid.shape
+        self._push(None)
+        yield
+        for i, s in enumerate(self.plan["steps"]):
+            self._step = i
+            if s["kind"] == "board":
+                pk.place_board(p.board_dx, p.board_dy, p.board_w, p.board_l, self.fmt)
+                self._push(None)
+                yield
+                continue
+            for rec in step_folds(pk, s):
+                self._push(rec)
+                yield
+        if p.model != "cad" and pk.free is None and self.states[-1]["rec"] is not None:
+            rec = self.states.pop()["rec"]
+            self._push(rec, final=True)
+
+    def summary(self) -> dict:
+        def r(b):
+            return {"x": round(b[0], 1), "y": round(b[1], 1), "h": round(b[2], 1)}
+        rows = [{"step": s["step"] + 1, "action": "Flat sheet" if s["step"] < 0 else
+                 describe(self.plan["steps"][s["step"]], self.fmt), "bbox_mm": r(s["bbox"])} for s in self.states]
+        end = self.states[-1] if self.states else {}
+        return {"bbox_mm": r(end["bbox"]) if self.ok else None, "complete": self.ok,
+                "error": None if self.error is None else {"step": self.error[0] + 1, "message": self.error[1]},
+                "folds": sum(s["rec"] is not None for s in self.states), "stages": rows,
+                "overlaps": end.get("collision"), "precision_mm": self.params.res if self.params else None,
+                "model": self.plan["cloth"]["model"]}
+
+
+def describe(s: dict, fmt=mm_text) -> str:
+    """One readable line per step: used by the app, the CLI and the exports."""
+    k = s["kind"]
+    n = int(s.get("times", 1))
+    rep = f", {n} times" if n > 1 else ""
+    if k == "board":
+        return "Place the board"
+    if k == "half":
+        return f"Fold in half, {s['side']} over {OPPOSITE[s['side']]}{rep}"
+    if k == "edge":
+        gap = f", {fmt(s['gap'])} gap" if abs(s["gap"]) > 1e-6 else ""
+        return f"Fold {s['side']} flap over the board{gap}{rep}"
+    if k == "flap":
+        d = f"{s['depth']:g}%" if s["pct"] else fmt(s["depth"])
+        return f"Fold {d} in from the {s['side']}{rep}"
+    if k == "roll":
+        return f"Roll the board to the {s['side']}{rep}"
+    if k == "wrap":
+        where = "sides" if s["axis"] == "x" else "ends"
+        return f"{'Roll up' if s['method'] == 'roll' else 'Wrap'} the {where} to board size"
+    if s["a"] is None or s["b"] is None:
+        return "Fold along a drawn line"
+    v = np.subtract(s["b"], s["a"])
+    return f"Fold along a line at {math.degrees(math.atan2(v[1], v[0])) % 180:.0f}\u00b0"
+
+
+# ------------------------------------------------------------------ three models on one plan
+MODEL_NAMES = {"cad": "Exact fold", "cloth": "Cloth-like", "settle": "Newton cloth physics"}
+
+
+def compare(plan: dict, out_dir: str, models=("cad", "cloth", "settle"), log=lambda *_: None) -> dict:
+    """Run the plan through each model. results.json is rewritten after every model, so another process can
+    follow the progress; the final geometry of each goes to <model>.npz."""
+    os.makedirs(out_dir, exist_ok=True)
+    res = {"rows": {}, "finished": False}
+
+    def write():
+        tmp = os.path.join(out_dir, "results.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2)
+        for _ in range(50):      # Windows refuses the swap while the app is reading the old file
+            try:
+                os.replace(tmp, os.path.join(out_dir, "results.json"))
+                return
+            except PermissionError:
+                time.sleep(0.05)
+    for m in models:
+        t0 = time.perf_counter()
+        try:
+            q = copy.deepcopy(plan)
+            q["cloth"]["model"] = "cad" if m == "cad" else "cloth"
+            run = PlanRun(q).finish()
+            if run.error:
+                raise PlanError(run.error[1])
+            end, note = run.states[-1], ""
+            if m == "settle":
+                if end.get("board_pos") is None:
+                    raise PlanError("The physics check needs the board in the packet.")
+                from cloth_settle import settle_state
+                end = settle_state(end, run.shape, end["board_shape"], run.params, press_kpa=run.params.press_kpa)
+                h999 = end["settle_info"].get("h_p999_mm")
+                note = "" if h999 is None else f"height without single raised points {h999:.1f} mm"
+            x0, x1, y0, y1, h = end["bbox_extents_mm"]
+            res["rows"][m] = {"bbox": [x1 - x0, y1 - y0, h], "note": note}
+            np.savez(os.path.join(out_dir, f"{m}.npz"), pos=end["pos"], shape=run.shape,
+                     board_shape=end["board_shape"], ext=end["bbox_extents_mm"],
+                     board_pos=np.zeros((0, 3)) if end.get("board_pos") is None else end["board_pos"])
+        except Exception as ex:      # one model failing must not hide the others
+            res["rows"][m] = {"error": str(ex) or type(ex).__name__}
+        res["rows"][m]["seconds"] = round(time.perf_counter() - t0, 1)
+        log(m, res["rows"][m])
+        write()
+    res["finished"] = True
+    write()
+    return res
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Fold a saved plan and print the size after every fold.")
+    ap.add_argument("plan", nargs="?", help="plan .json (default: the reference video fold)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--compare", metavar="DIR", help="run all three models and write results.json there")
+    a = ap.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        plan = load_plan(a.plan) if a.plan else default_plan()
+    except PlanError as ex:
+        print(ex, file=sys.stderr)
+        return 2
+    if a.compare:
+        compare(plan, a.compare, log=lambda m, r: print(MODEL_NAMES[m], r, flush=True))
+        return 0
+    s = PlanRun(plan).finish().summary()
+    if a.json:
+        print(json.dumps(s, indent=2, ensure_ascii=False))
+    else:
+        for r in s["stages"]:
+            b = r["bbox_mm"]
+            print(f"{r['step']:>3}  {r['action']:<46}{b['x']:>8.1f} x {b['y']:>7.1f} x {b['h']:>5.1f} mm")
+        if s["error"]:
+            print(f"Stopped at step {s['error']['step']}: {s['error']['message']}")
+        else:
+            b = s["bbox_mm"]
+            print(f"\nFinished size: {b['x']:.1f} x {b['y']:.1f} x {b['h']:.1f} mm")
+    return 0 if s["complete"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

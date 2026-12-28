@@ -1,0 +1,78 @@
+{
+  "name": "Corner fold on a small board",
+  "sheet": {
+    "w": 1520.0,
+    "l": 2280.0,
+    "t": 0.35
+  },
+  "board": {
+    "w": 300.0,
+    "l": 400.0,
+    "t": 3.0,
+    "dx": 0.0,
+    "dy": 0.0,
+    "turned": false,
+    "foldable": false
+  },
+  "cloth": {
+    "model": "cad",
+    "loft": 1.0,
+    "bend": 1.0,
+    "press_kpa": 3.0,
+    "loft_free": 2.0,
+    "res": 0.0
+  },
+  "steps": [
+    {
+      "kind": "board"
+    },
+    {
+      "kind": "line",
+      "a": [
+        0.0,
+        1980.0
+      ],
+      "b": [
+        300.0,
+        2280.0
+      ],
+      "flip": "L"
+    },
+    {
+      "kind": "line",
+      "a": [
+        1220.0,
+        2280.0
+      ],
+      "b": [
+        1520.0,
+        1980.0
+      ],
+      "flip": "L"
+    },
+    {
+      "kind": "edge",
+      "side": "left",
+      "gap": 0.0,
+      "times": 1
+    },
+    {
+      "kind": "edge",
+      "side": "right",
+      "gap": 0.0,
+      "times": 1
+    },
+    {
+      "kind": "wrap",
+      "axis": "x",
+      "method": "fold"
+    },
+    {
+      "kind": "wrap",
+      "axis": "y",
+      "method": "roll"
+    }
+  ],
+  "format": "fold-plan",
+  "version": 1
+}

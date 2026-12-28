@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-fold_planner.py - Fold Planner: enter the sheet, place the board, build the fold sequence, read the finished size.
+fold_planner.py - Wellspun: enter the sheet, place the board, build the fold sequence, read the finished size.
 
 Native window (Newton ViewerGL + its ImGui). Geometry from Warp through fold_plan.py. No browser, no animation:
 every state shown is a computed static state.
@@ -760,7 +760,7 @@ class App:
         r.ambient_sky, r.ambient_ground = (0.55, 0.57, 0.62), (0.22, 0.23, 0.27)
         sun = np.array([-0.55, -0.35, 0.75])
         r._sun_direction = sun / np.linalg.norm(sun)
-        r.set_title("Fold Planner")
+        r.set_title("Wellspun")
 
     def theme(self):
         ig = self.ig
@@ -956,7 +956,7 @@ class App:
     def ui_top(self):
         ig, s = self.ig, self.s
         ig.align_text_to_frame_padding()
-        self.text("Fold Planner", INK, self.f_num, 22, wrap=False)
+        self.text("Wellspun", INK, self.f_num, 22, wrap=False)
         ig.same_line(0, 24 * s)
         ig.set_next_item_width(230 * s)
         _, name = ig.input_text("##name", self.plan["name"])
@@ -1595,7 +1595,7 @@ def grab(app: App):
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Fold Planner: finished size of a folded sheet before it is made.")
+    ap = argparse.ArgumentParser(description="Wellspun: finished size of a folded sheet before it is made.")
     ap.add_argument("plan", nargs="?", help="plan .json to open (default: the reference video fold)")
     ap.add_argument("--screenshot", help="save the window to this PNG and exit")
     ap.add_argument("--state", type=int, default=-1, help="state to show in the screenshot (0 = flat sheet)")

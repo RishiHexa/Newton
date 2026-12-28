@@ -1,4 +1,4 @@
-# Fold Planner
+# Wellspun
 
 Tells you the finished size (width, length, height) of a sheet folded around a board, before anyone folds it.
 

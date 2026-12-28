@@ -9,11 +9,13 @@ The first start on a computer compiles the fold engine, which can take up to a m
 ## Using it
 
 The app opens on *Best case*: a 224 x 400 mm board at the front left corner, which folds level everywhere.
-The three buttons at the top left load a ready-made run:
+The four buttons at the top left load a ready-made run:
 
 - **Best case:** as above.
 - **Centred:** a longer board, 224 x 488 mm, in the middle of the cloth. Also level everywhere.
 - **Real run:** the hand fold in the reference video, in its order. Its sizes are estimates from the footage.
+  Measured in the video: about 240 x 275 x 45 mm. Layer looseness is set to match that height.
+- **Estimate run:** the same sheet with a 245 x 370 mm board, rolled up fully. Level everywhere.
 
 *Reset* returns to the run you chose last. A board position is kept as the distance from the cloth's left and front edges, or centred.
 
@@ -59,7 +61,8 @@ magenta the fold line.
   repeats it, *Exact fold* goes back. Only the real folds keep their bend, so the cloth spans hollows.
   It shows how the packet looks and is not measured against real cloth: the creases are random and
   add 1 to 2.5 mm of height, so take the size from *Finished size*.
-- *Compare methods* folds the same plan three ways: exact, cloth-like, and with Newton cloth physics.
+- `foldbbox/fold_plan.py plan.json --compare DIR` (command line) folds a plan three ways: exact, cloth-like, and with
+  Newton cloth physics.
 - *Cloth and accuracy* has four sliders for the live cloth. None of them changes the finished size, which is for the
   thickness you typed in, under a light hand (1 kPa).
   - *Elasticity*: how far the cloth gives when pulled tight while folding. Let go, free ends shrink back towards the

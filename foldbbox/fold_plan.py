@@ -109,13 +109,23 @@ def video_plan() -> dict:
     return d
 
 
-# ready-made runs: button, plan, tooltip, note under the result
+def video_clean_plan() -> dict:
+    """The video's sheet and first folds, with a board that suits the cloth and the end rolled up all the way:
+    every layer ends at an edge, so there is no gap in the middle of the packet."""
+    d = video_plan()
+    d["name"] = "Estimate run"
+    d["board"].update(w=245.0, l=370.0, left=0.0, front=0.0)
+    d["cloth"].update(loft=1.0, res=5.0)
+    d["steps"][4:6] = [{"kind": "wrap", "axis": "y", "method": "roll"}]
+    return d
+
+
+# ready-made runs: button, plan, tooltip
 RUNS = [
-    ("Best case", start_plan, "Board size and position that fold level everywhere", ""),
-    ("Centred", centred_plan, "A longer board, 224 x 488 mm, in the middle of the cloth", ""),
-    ("Real run", video_plan, "The hand fold in the reference video, step by step",
-     "Measured in the video: about 240 x 275 x 45 mm (width 210-270, length 240-320, height 35-55). "
-     "Sheet and board sizes are estimates from the footage, and layer looseness is set to match the height."),
+    ("Best case", start_plan, "Board size and position that fold level everywhere"),
+    ("Centred", centred_plan, "A longer board, 224 x 488 mm, in the middle of the cloth"),
+    ("Real run", video_plan, "The hand fold in the reference video, step by step"),
+    ("Estimate run", video_clean_plan, "The video's sheet with a 245 x 370 mm board, rolled up fully: level everywhere"),
 ]
 
 

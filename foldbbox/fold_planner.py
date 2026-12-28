@@ -20,9 +20,7 @@ import json
 import math
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import time
 
 import numpy as np
@@ -297,8 +295,7 @@ class App:
         self.see, self.toast = False, ("", 0.0, False)
         self.drag = None
         self.dialog = None
-        self.job = self.job_dir = None
-        self.job_rows, self.shown = {}, None    # results per model; shown = (model name, Geo, bbox)
+        self.shown = None    # results per model; shown = (model name, Geo, bbox)
         self.geo_key, self.geo, self.redraw = None, None, True
         self.bridged = {}               # step number -> that state as drawn
         self.frame_view, self.framed = "iso", None
@@ -342,8 +339,7 @@ class App:
 
     def _restart(self):
         self.due, self.pending = time.time() + 0.15, None
-        self.stop_job()
-        self.job_rows, self.shown = {}, None
+        self.shown = None
         self.clean, self.clean_note = None, ("", False)
 
     def step_history(self, src: list, dst: list):
@@ -362,7 +358,7 @@ class App:
         self.saved = json.dumps(plan)
 
     def tick(self):
-        """Work between frames: recompute (one fold at a time), watch the physics job and the file dialog."""
+        """Work between frames: recompute (one fold at a time), watch the file dialog."""
         if self.due and time.time() >= self.due and self.drag is None:
             self.due, self.pending = 0.0, fp.PlanRun(self.plan, fmt=self.fmt)
         if self.pending is not None:
@@ -383,7 +379,6 @@ class App:
                     self.edit.clear()
                     self.changed()
                 self.clean_note = (c.message, c.plan is None)
-        self._poll_job()
         if self.live and not self.live.sim.settled:
             self.live.advance()
             self.shown, self.redraw = ("live", self.live, self.live.bbox), True
@@ -463,7 +458,7 @@ class App:
             os.makedirs(out, exist_ok=True)
             s = self.run.summary()
             with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
-                json.dump(dict(s, plan=self.plan, compared=self.job_rows), f, indent=2, ensure_ascii=False)
+                json.dump(dict(s, plan=self.plan), f, indent=2, ensure_ascii=False)
             with open(os.path.join(out, "steps.csv"), "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
                 w.writerow(["step", "action", "width x (mm)", "length y (mm)", "height (mm)"])
@@ -476,50 +471,6 @@ class App:
             return None
         self.say(f"Exported to {os.path.relpath(out)}")
         return out
-
-    # ---------------------------------------------------------------- three models (separate process)
-    def start_job(self):
-        self.stop_job()
-        self.job_rows = {}
-        self.job_dir = tempfile.TemporaryDirectory(prefix="fold_planner_", ignore_cleanup_errors=True)
-        f = os.path.join(self.job_dir.name, "plan.json")
-        fp.save_plan(self.plan, f)
-        self.job = subprocess.Popen([sys.executable, os.path.join(HERE, "fold_plan.py"), f, "--compare",
-                                     self.job_dir.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        self.job_t0 = time.time()
-
-    def stop_job(self):
-        if self.job is not None and self.job.poll() is None:
-            self.job.kill()
-            self.job.wait()
-        self.job = None
-
-    def _poll_job(self):
-        if self.job is None:
-            return
-        over = self.job.poll() is not None
-        try:
-            with open(os.path.join(self.job_dir.name, "results.json"), encoding="utf-8") as f:
-                self.job_rows = json.load(f)["rows"]
-        except (OSError, json.JSONDecodeError):
-            pass
-        if over:
-            self.job = None
-            if len(self.job_rows) < 3:
-                self.say("The comparison stopped early. Run it again.", True)
-
-    def show_model(self, m: str):
-        try:
-            with np.load(os.path.join(self.job_dir.name, f"{m}.npz")) as z:
-                st = {"pos": z["pos"], "board_pos": z["board_pos"], "board_shape": z["board_shape"],
-                      "bbox_extents_mm": z["ext"], **{k: z[k] for k in ("flat", "b_axis") if k in z}}
-                self.shown = (m, Geo(st, z["shape"], self.plan["board"]["t"], self.plan["sheet"]["t"],
-                                     self.run.params.res if self.run else 5.0), self.job_rows[m]["bbox"])
-        except OSError as ex:
-            self.say(f"Could not load this result: {ex}", True)
-            return
-        self.redraw = True
 
     @property
     def live(self):
@@ -1006,9 +957,9 @@ class App:
         ig, s = self.ig, self.s
         self.heading("Ready-made runs")
         now = self.which_run()
-        w = (ig.get_content_region_avail().x - 2 * ig.get_style().item_spacing.x) / 3
-        for i, (name, make, tip, _) in enumerate(fp.RUNS):
-            if i:
+        w = (ig.get_content_region_avail().x - ig.get_style().item_spacing.x) / 2
+        for i, (name, make, tip) in enumerate(fp.RUNS):
+            if i % 2:
                 ig.same_line()
             if self.button(name, i == now, w=w, tip=tip) and i != now:
                 self.run_i = i
@@ -1361,16 +1312,10 @@ class App:
                           f"That one is for cloth under a light hand (1 kPa).",
                           INK, size=14)
             now = self.which_run()
-            note = fp.RUNS[now][3] if now is not None else ""
-            if note:
-                self.text(note, INK, size=14)
-            for what, v, g in fp.rounding_notes(self.plan):
-                self.text(f"Folded with {what} {self.fmt(g)} instead of {self.fmt(v)}. "
-                          "A finer precision avoids this.", MUTED, size=14)
             if r.packet.eased:
                 self.text(f"Up to {self.fmt(max(map(abs, r.packet.eased)))} of cloth is eased into or out of a fold, "
                           "so the last flap ends at the edge.", MUTED, size=14)
-            if r.packet.free is None and r.packet.press and r.packet.has_board and not note:
+            if r.packet.free is None and r.packet.press and r.packet.has_board and now is None:
                 if getattr(r, "slope", None) is None:
                     r.slope = max(fp.uneven(r))
                 if r.slope > 0:
@@ -1383,8 +1328,6 @@ class App:
         if r.states:
             self.ui_top_view()
             ig.dummy((0, 6 * s))
-        if r.ok:
-            self.ui_methods()
 
     def ui_top_view(self):
         """The packet from above. Shows the fold line of the selected state on the packet BEFORE that fold.
@@ -1495,37 +1438,6 @@ class App:
             self.drag = None
             self.changed()
 
-    def ui_methods(self):
-        ig, s = self.ig, self.s
-        self.heading("Compare methods")
-        running = self.job is not None
-        if not self.job_rows and not running:
-            self.text("Fold the same plan three ways: exact, cloth-like and with Newton cloth physics. "
-                      "Takes two to four minutes. Changing the plan cancels it.", MUTED, size=14)
-        for m, name in fp.MODEL_NAMES.items():
-            row = self.job_rows.get(m)
-            if row is None:
-                if running:
-                    self.text(f"{name}: calculating, {time.time() - self.job_t0:.0f} s", MUTED)
-                    break
-                continue
-            self.text(name, INK, self.f_bold, wrap=False)
-            if "error" in row:
-                self.text(row["error"], RED, size=14)
-                continue
-            on = bool(self.shown and self.shown[0] == m)
-            self.right(70 * s)
-            if self.button(("Hide" if on else "Show") + f"##{m}", w=70 * s):
-                self.shown, self.redraw = None, True
-                if not on:
-                    self.show_model(m)
-            self.text(self.size(row["bbox"]) + (f"\n{row['note']}" if row.get("note") else ""), MUTED, size=14)
-        if running:
-            if self.button("Cancel"):
-                self.stop_job()
-        elif self.button("Compare again" if self.job_rows else "Compare methods", enabled=not self.busy()):
-            self.start_job()
-
     # ---------------------------------------------------------------- centre
     def ui_views(self):
         ig, s = self.ig, self.s
@@ -1632,7 +1544,6 @@ def main(argv=None) -> int:
     else:
         viewer.renderer.window.maximize()
         loop(app)
-    app.stop_job()
     viewer.close()
     return 0
 

@@ -239,7 +239,7 @@ def test_newton_comes_to_rest_near_the_exact_height():
 
 def test_ready_made_runs():
     size = {}
-    for i, (name, make, _, _) in enumerate(fp.RUNS):
+    for i, (name, make, _) in enumerate(fp.RUNS):
         r = fp.PlanRun(fp.normalise(make())).finish()
         assert r.ok and fp.run_of(make()) == i, (name, r.error)
         size[name] = [round(v, 1) for v in r.bbox]

@@ -65,6 +65,23 @@ magenta the fold line.
 
 **Export result** writes `exports/<plan>-<time>/`: `result.json`, `steps.csv`, `plan.json` and `view.png`.
 
+### Fitted sheets
+
+Under *Sheet*, choose *Fitted sheet* and give the mattress width, length and wall height. *152TC fitted sheet* under
+*My runs* is the sequence of `reference_video/152TC.mp4` from 1:18, except that the strip is folded in even thirds (steps 4 and 5).
+In the video the front end stops short, which leaves a ledge in the packet.
+
+- The sheet starts halved across its length, one end tucked into the other, crease on the right, elastic pulled in.
+  That shape is simulated once as soft cloth. The 152 x 203 x 35 cm one is stored; another size takes about 5 s.
+- *Fold in half*, *Fold a flap* and drawn lines at any angle work as on a flat sheet. The folds are exact and stiff,
+  and carry the gathers with them. There is no board for a fitted sheet yet.
+- *Colour layers* shows the outer panel blue, inner panel orange, inner walls red and outer walls green.
+- *Turn into cloth* loosens the step on screen and lets it settle, in about 7 s. All layers are carried by one shared
+  movement, so they do not pass through each other, also where they stand on edge in a fold. About 0.7 % of the mesh
+  edges still cross another layer, at the gathered rim of the starting sheet; in the finished block it is about 2 %.
+- Width and length follow from the fold lines. The height does not predict anything: it is layers x thickness x
+  *Layer looseness*, and more where few layers lie over each other. Looseness 1.8 is set to look like the video.
+
 ## What the number depends on
 
 - Height is mostly *number of layers x cloth thickness*. The 0.35 mm default is an estimate from the reference
@@ -99,6 +116,8 @@ magenta the fold line.
 |---|---|
 | `foldbbox/fold_planner.py` | the app (Newton ViewerGL and ImGui) |
 | `foldbbox/fold_plan.py` | plan format, runner and command line: `python foldbbox/fold_plan.py plans/reference-video.json` |
+| `foldbbox/fitted_fold.py` | folds the fitted sheet on its own mesh, and its live cloth |
+| `foldbbox/fitted_cloth.py` | cuts, sews and settles the fitted sheet; `fitted_152x203x35.npz` is the stored result |
 | `foldbbox/bends.py` | draws folds so that layers never cross |
 | `foldbbox/cloth_sim.py` | the live cloth behind *Turn into cloth* (Warp) |
 | `foldbbox/fold_warp.py`, `fold_line.py`, `cloth_settle.py` | fold engines |

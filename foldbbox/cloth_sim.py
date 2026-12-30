@@ -445,6 +445,9 @@ class ClothSim:
         if passes % 2:
             wp.copy(b, a)
 
+    def _together(self):
+        """For meshes whose layers do not lie in straight columns, see fitted_fold.py."""
+
     def step(self, substeps: int = 4):
         if self.settled:
             return
@@ -471,6 +474,7 @@ class ClothSim:
             wp.launch(k_columns, len(self.start) - 1, [self.x, self.order, self.start, self.gap, self.hold,
                                                          SINK * DT * min(4.0 * max(self.press - REF_KPA, 0.0), 40.0)],
                       device=self.dev)
+            self._together()
             wp.launch(k_velocity, n, [self.x, self.x0, self.v, DT, 0.6, 400.0], device=self.dev)
             if self.back is not None and self.time < RECOIL:
                 wp.launch(k_shift, self.nc, [self.x, self.back, DT / RECOIL], device=self.dev)

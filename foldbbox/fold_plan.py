@@ -21,6 +21,10 @@ Steps
                                                                  flip = the side of a -> b that moves
 half, edge, flap and roll take "times" (default 1).
 
+A sheet with "drop" (wall height, mm) more than 0 is a FITTED sheet, w x l on the mattress. It starts halved across
+its length, one end tucked into the other, crease on the right, and is folded by fitted_fold.py on its own mesh.
+It takes half, flap and line; there is no board for it.
+
     python foldbbox/fold_plan.py plans/reference-video.json            # size after every fold
     python foldbbox/fold_plan.py plan.json --json
     python foldbbox/fold_plan.py plan.json --compare out_dir           # all three models (1 to 2 min)
@@ -41,6 +45,7 @@ import warp as wp
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fold_bbox import Params  # noqa: E402
 from fold_line import LineFold, k_line_hinge, line_frame, sample  # noqa: E402
+from fitted_fold import FittedPacket, settle as settle_fitted  # noqa: E402
 from fold_warp import _FIELDS_F, _FIELDS_I, WarpFold  # noqa: E402
 
 SIDES = {"left": (0, False), "right": (0, True), "front": (1, False), "back": (1, True)}   # axis, far side?
@@ -63,7 +68,7 @@ def default_plan() -> dict:
     """The fold in the reference video, as a sequence."""
     return {
         "name": "Reference video",
-        "sheet": {"w": 2280.0, "l": 2540.0, "t": 0.35},
+        "sheet": {"w": 2280.0, "l": 2540.0, "t": 0.35, "drop": 0.0},      # drop: wall of a fitted sheet
         "board": {"w": 225.0, "l": 420.0, "t": 2.0, "dx": 0.0, "dy": 0.0,
                   "left": None, "front": None,      # distance from the cloth's edges; None = centred (+ dx, dy)
                   "turned": False, "foldable": True},
@@ -322,6 +327,20 @@ def board_size(plan: dict):
     return (b["l"], b["w"]) if b["turned"] else (b["w"], b["l"])
 
 
+def is_fitted(plan: dict) -> bool:
+    return plan["sheet"].get("drop", 0.0) > 0
+
+
+def check_fitted(plan: dict):
+    """A fitted sheet that can be made and laid down with its walls turned in."""
+    s = plan["sheet"]
+    room = min(s["w"], 0.5 * s["l"])
+    if not 100 <= s["drop"] <= 0.45 * room:
+        raise PlanError(f"The wall of a fitted sheet this size must be between 100 and {0.45 * room:.0f} mm high.")
+    if s["w"] * s["l"] > 9.0e6:
+        raise PlanError("This fitted sheet is too large to fold here (more than 9 square metres).")
+
+
 def plan_params(plan: dict) -> Params:
     s, b, c = plan["sheet"], plan["board"], plan["cloth"]
     for d, k, what in ((s, "w", "Sheet width"), (s, "l", "Sheet length"), (s, "t", "Cloth thickness"),
@@ -347,6 +366,8 @@ def plan_params(plan: dict) -> Params:
 
 def rounding_notes(plan: dict) -> list[tuple]:
     """Sizes the grid cannot represent exactly: what was typed -> what is folded."""
+    if is_fitted(plan):
+        return []                           # folded on its own mesh, any size is exact
     r = plan_res(plan)
     out = []
     for sec, k, what in (("sheet", "w", "sheet width"), ("sheet", "l", "sheet length"), ("board", "w", "board width"),
@@ -706,6 +727,8 @@ def corner_line(pk: Packet) -> dict:
 def step_folds(pk: Packet, s: dict):
     """Carry out one step. Yields a record after every single fold, or None while working one out."""
     kind = s["kind"]
+    if isinstance(pk, FittedPacket) and kind in ("board", "edge", "roll", "wrap"):
+        raise PlanError("A fitted sheet is folded without a board here. Remove this step, or use half, flap or line.")
     if kind in ("edge", "roll", "wrap") and not pk.has_board:
         raise PlanError("This fold uses the board's edges. Move it after 'Place the board'.")
     if kind == "line":
@@ -876,6 +899,7 @@ class PlanRun:
 
     def __init__(self, plan: dict, device=None, fmt=mm_text, light: bool = False):
         self.light = light                      # sizes only: no 3D states (several times faster)
+        self.fitted = is_fitted(plan)
         self.plan, self.fmt = copy.deepcopy(plan), fmt
         self.states: list[dict] = []
         self.error: tuple[int, str] | None = None
@@ -909,7 +933,8 @@ class PlanRun:
 
     def _push(self, rec, final: bool = False):
         # cloth-like: the collision fix takes seconds, so only the finished packet gets it (stages: check only)
-        self.packet.grid.max_fix_iter = 60 if final else 0
+        if not self.fitted:
+            self.packet.grid.max_fix_iter = 60 if final else 0
         if self.light:
             self.states.append({"step": self._step, "rec": rec})
             return
@@ -924,14 +949,18 @@ class PlanRun:
         n_board = sum(s["kind"] == "board" for s in self.plan["steps"])
         if n_board > 1:
             raise PlanError("The board can only be placed once. Remove the extra 'Place the board' step.")
-        pk = self.packet = Packet(p, self.plan["board"]["foldable"], device,
-                                  self.plan["cloth"]["press_flat"])
-        self.shape = pk.grid.shape
+        if self.fitted:
+            check_fitted(self.plan)
+            sheet, x = yield from settle_fitted(p.sheet_w, p.sheet_l, self.plan["sheet"]["drop"])
+            pk = self.packet = FittedPacket(sheet, x, p, self.plan["cloth"]["press_flat"], PlanError)
+        else:
+            pk = self.packet = Packet(p, self.plan["board"]["foldable"], device, self.plan["cloth"]["press_flat"])
+            self.shape = pk.grid.shape
         self._push(None)
         yield
         for i, s in enumerate(self.plan["steps"]):
             self._step = i
-            if s["kind"] == "board":
+            if s["kind"] == "board" and not self.fitted:
                 b = self.plan["board"]
                 pk.place_board(b["dx"], b["dy"], p.board_w, p.board_l, self.fmt, b["left"], b["front"])
                 self._push(None)
@@ -941,14 +970,15 @@ class PlanRun:
                 if rec is not None:
                     self._push(rec)
                 yield
-        if p.model != "cad" and not self.light and pk.free is None and self.states[-1]["rec"] is not None:
+        if p.model != "cad" and not self.fitted and not self.light and pk.free is None and self.states[-1]["rec"] is not None:
             rec = self.states.pop()["rec"]
             self._push(rec, final=True)
 
     def summary(self) -> dict:
         def r(b):
             return {"x": round(b[0], 1), "y": round(b[1], 1), "h": round(b[2], 1)}
-        rows = [{"step": s["step"] + 1, "action": "Flat sheet" if s["step"] < 0 else
+        rows = [{"step": s["step"] + 1, "action": ("Halved fitted sheet" if self.fitted else "Flat sheet")
+                 if s["step"] < 0 else
                  describe(self.plan["steps"][s["step"]], self.fmt), "bbox_mm": r(s["bbox"])} for s in self.states]
         end = self.states[-1] if self.states else {}
         return {"bbox_mm": r(end["bbox"]) if self.ok else None, "complete": self.ok,
@@ -1129,6 +1159,8 @@ def settle_start(pk: Packet) -> dict:
 def compare(plan: dict, out_dir: str, models=("cad", "cloth", "settle"), log=lambda *_: None) -> dict:
     """Run the plan through each model. results.json is rewritten after every model, so another process can
     follow the progress; the final geometry of each goes to <model>.npz."""
+    if is_fitted(plan):
+        raise PlanError("The models can only be compared for a flat sheet.")
     os.makedirs(out_dir, exist_ok=True)
     res = {"rows": {}, "finished": False}
 
@@ -1197,7 +1229,11 @@ def main(argv=None) -> int:
         print(ex, file=sys.stderr)
         return 2
     if a.compare:
-        compare(plan, a.compare, log=lambda m, r: print(MODEL_NAMES[m], r, flush=True))
+        try:
+            compare(plan, a.compare, log=lambda m, r: print(MODEL_NAMES[m], r, flush=True))
+        except PlanError as ex:
+            print(ex, file=sys.stderr)
+            return 2
         return 0
     s = PlanRun(plan).finish().summary()
     if a.json:

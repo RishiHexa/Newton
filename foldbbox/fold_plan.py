@@ -17,7 +17,8 @@ Steps
   {"kind": "flap", "side": "left", "depth": 300, "pct": false}   fold a flap of this depth (mm, or % of the size)
   {"kind": "roll", "side": "back"}                               turn the board over, wrapped, towards a side
   {"kind": "wrap", "axis": "x", "method": "fold"|"roll"}         repeat until nothing sticks out past the board
-  {"kind": "line", "a": [x, y], "b": [x, y], "flip": "L"|"R"}    fold along any line (mm, table coordinates)
+  {"kind": "line", "a": [x, y], "b": [x, y], "flip": "L"|"R"}    fold along any line (mm, table coordinates);
+                                                                 flip = the side of a -> b that moves
 half, edge, flap and roll take "times" (default 1).
 
     python foldbbox/fold_plan.py plans/reference-video.json            # size after every fold
@@ -143,6 +144,13 @@ def run_of(plan: dict) -> int | None:
     return next((i for i, r in enumerate(RUNS) if key(r[1]()) == k), None)
 
 
+def blank_plan(old: dict) -> dict:
+    """Start of a run the user defines from scratch: the same sheet, board size and cloth, and no folds yet."""
+    d = normalise(dict(old, name="My run", steps=[]))
+    d["board"].update(dx=0.0, dy=0.0, left=None, front=None)
+    return d
+
+
 TEMPLATES = {
     "Reference video": default_plan()["steps"],
     "Wrap the board, no rolling": [{"kind": "board"}, {"kind": "wrap", "axis": "x", "method": "fold"},
@@ -164,6 +172,66 @@ def new_step(kind: str) -> dict:
         "wrap": {"kind": "wrap", "axis": "x", "method": "fold"},
         "line": {"kind": "line", "a": None, "b": None, "flip": "L"},   # None: a corner of the packet, set on run
     }[kind])
+
+
+def straight(line: dict):
+    """(axis, position, far side moves?) of a line parallel to an edge of the sheet, or None for an angled one."""
+    (ax, ay), (bx, by) = line["a"], line["b"]
+    if (abs(ax - bx) < 1e-6) == (abs(ay - by) < 1e-6):      # angled, or both points the same
+        return None
+    axis = 0 if abs(ax - bx) < 1e-6 else 1
+    n = line_frame(line)[2]
+    return axis, float(line["a"][axis]), bool(n[axis] > 0)
+
+
+def snap_line(a, b, box, board, grid: float, near: float, step15: bool = False):
+    """Tidy up a line drawn by hand from a to b (mm). Returns its two points, or None if they are the same.
+    Almost level or upright lines become exactly so and stop at the middle of the cloth or at an edge of the
+    board when close to it. The ends of angled lines catch the corners and edge middles of the cloth.
+    box, board: (x0, x1, y0, y1), board may be None. near: catching distance. step15: only 15 degree steps."""
+    a, b = np.array(a, float), np.array(b, float)
+    v = b - a
+    if np.hypot(*v) < 1e-6:
+        return None
+    ang = math.degrees(math.atan2(v[1], v[0]))
+    if step15:
+        ang = 15.0 * round(ang / 15)
+        v = np.hypot(*v) * np.array([math.cos(math.radians(ang)), math.sin(math.radians(ang))])
+        b = a + v
+    elif abs((ang + 45) % 90 - 45) > 3.0:
+        xs, ys = ((box[k], 0.5 * (box[k] + box[k + 1]), box[k + 1]) for k in (0, 2))
+        marks = [np.array([x, y]) for i, x in enumerate(xs) for j, y in enumerate(ys) if (i, j) != (1, 1)]
+        for q in (a, b):
+            m = min(marks, key=lambda m: np.hypot(*(m - q)))
+            if np.hypot(*(m - q)) <= near:
+                q[:] = m
+        if np.hypot(*(b - a)) < 1e-6:
+            return None
+        ang = math.degrees(math.atan2(*(b - a)[::-1]))
+    if abs((ang + 45) % 90 - 45) <= (0.01 if step15 else 3.0):
+        axis = 0 if abs(math.sin(math.radians(ang))) > 0.7 else 1
+        pos = snap_pos(axis, 0.5 * (a[axis] + b[axis]), box, board, grid, near)
+        a[axis] = b[axis] = pos
+    return [round(float(t), 2) for t in a], [round(float(t), 2) for t in b]
+
+
+def snap_pos(axis: int, pos: float, box, board, grid: float, near: float) -> float:
+    """Position of a straight fold line: the middle of the cloth or a board edge when near, else on the grid."""
+    marks = [0.5 * (box[2 * axis] + box[2 * axis + 1])] + ([] if board is None else list(board[2 * axis:][:2]))
+    m = min(marks, key=lambda m: abs(m - pos))
+    return round((m if abs(m - pos) <= near else pos) / grid) * grid
+
+
+def flat_box(st: dict, res: float):
+    """Outlines (x0, x1, y0, y1) of the cloth and of the board (or None) in a state, without the rounded edges."""
+    n, flat = len(st["pos"]), st.get("flat")
+
+    def box(P, f):
+        P = P if f is None or not (np.asarray(f) == 1).any() else P[np.asarray(f) == 1]
+        return [float(v) for k in (0, 1) for v in (P[:, k].min() - 0.5 * res, P[:, k].max() + 0.5 * res)]
+    B = st.get("board_pos")
+    return (box(st["pos"], None if flat is None else flat[:n]),
+            None if B is None or not len(B) else box(B, None if flat is None else flat[n:]))
 
 
 def _num(d: dict, key: str, what: str, lo: float, strict: bool = True) -> float:
@@ -571,6 +639,18 @@ class Packet:
                                           float(self.p.res), D], device=f.dev)
         return self.p.bend_factor * math.pi * float(D.numpy()[0]) / 2.0
 
+    def fold_drawn(self, line: dict):
+        """A line drawn by the user. Parallel to an edge it is folded like every other straight fold, so the
+        packet stays on the exact grid and is pressed; only a real angle needs the free-line engine."""
+        s = straight(line)
+        if s is None:
+            return self.fold_line(line)
+        axis, pos, far = s
+        lo, hi = self.ext(axis)
+        if not lo + 1e-3 < pos < hi - 1e-3:
+            raise PlanError("The line does not cross the packet. Draw it across the cloth.")
+        return self.fold_axis(axis, pos, far)
+
     def fold_line(self, line: dict):
         try:
             a, _, n, _ = line_frame(line)
@@ -631,7 +711,7 @@ def step_folds(pk: Packet, s: dict):
     if kind == "line":
         if s["a"] is None or s["b"] is None:
             s.update(corner_line(pk))
-        yield pk.fold_line(s)
+        yield pk.fold_drawn(s)
         return
     if kind == "wrap":
         axis = "xy".index(s["axis"])
@@ -935,7 +1015,7 @@ class CleanFold:
     def _go(self):
         steps = self.old["steps"]
         if any(s["kind"] == "line" for s in steps):
-            raise PlanError("Clean fold does not work with angled folds yet.")
+            raise PlanError("Clean fold does not work with drawn or angled folds: their lines do not move with the board.")
         at = next((i for i, s in enumerate(steps) if s["kind"] == "board"), None)
         if at is None:
             raise PlanError("Place the board first.")
@@ -1020,6 +1100,10 @@ def describe(s: dict, fmt=mm_text) -> str:
         return f"{'Roll up' if s['method'] == 'roll' else 'Wrap'} the {where} to board size"
     if s["a"] is None or s["b"] is None:
         return "Fold along a drawn line"
+    q = straight(s)
+    if q:
+        side = (("left", "right"), ("front", "back"))[q[0]][q[2]]
+        return f"Fold {side} part over a drawn line"
     v = np.subtract(s["b"], s["a"])
     return f"Fold along a line at {math.degrees(math.atan2(v[1], v[0])) % 180:.0f}\u00b0"
 

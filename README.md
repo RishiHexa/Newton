@@ -17,7 +17,7 @@ The four buttons at the top left load a ready-made run:
   Measured in the video: about 240 x 275 x 45 mm. Layer looseness is set to match that height.
 - **Estimate run:** the same sheet with a 245 x 370 mm board, rolled up fully. Level everywhere.
 
-*Reset* returns to the run you chose last. A board position is kept as the distance from the cloth's left and front edges, or centred.
+*Reset* returns to the run you opened or saved last. A board position is kept as the distance from the cloth's left and front edges, or centred.
 
 1. **Sheet:** pick a standard size or type width, length and cloth thickness.
 2. **Board:** type its size and its distance from the left and front edges. Or select *Place the board* in the
@@ -25,6 +25,22 @@ The four buttons at the top left load a ready-made run:
 3. **Fold sequence:** *Add a fold*, then click a step to change it. Drag steps to reorder them, or use Up and Down.
    *Templates* holds ready-made sequences.
 4. **Finished size** updates after every change.
+
+### Define your own run
+
+1. Press *New run*. It keeps the sheet and board sizes and starts with a flat sheet, seen from above.
+2. Drag across the cloth to draw the fold line. The shaded side moves, the thin outline shows where it lands.
+   Click the other side to move that one, drag the line to shift it, or type its distance and angle.
+3. Press *Fold* (or Enter). The picture shows the folded packet, ready for the next line. *Undo* takes a fold back.
+4. *Place the board* puts the board on at that point. Drag it into place, then choose *Draw fold* to go on.
+   Folds from *Add a fold* can be mixed in.
+5. Type a name in the top bar and press *Save run*. The run then has its own button under *My runs*.
+   The files are in `plans/my-runs/`; delete a file to remove the run.
+
+*Draw folds* above the 3D view does the same for any plan. The new fold comes after the step on screen.
+Lines within 3 degrees of level or upright become straight and catch the middle of the cloth and the board's edges.
+Hold Shift for 15 degree steps. For a small angle, type it. Lines stay where they were drawn: if you change the sheet
+or an earlier fold afterwards, check the later lines.
 
 To walk through the folding, press *From start* under the 3D view, then *Next* (or the arrow keys). Every single fold
 is described, and the part that moves next is shaded magenta on the packet. The cards below jump to any fold.
@@ -39,7 +55,7 @@ changes the board size and moves the board to the front left corner of the cloth
 | Fold over the board | Folds what sticks out past one board edge, with an optional gap. |
 | Roll the board | Turns the board over with the cloth around it. |
 | Wrap to board size | Repeats until nothing sticks out, by folding flaps over or by rolling the board. |
-| Fold along a line | Any angle. Draw it on the top view. |
+| Fold along a line | Any angle. Draw it with *Draw folds* or on the top view. |
 
 Folds placed before *Place the board* are pre-folds. If a step cannot be done, the plan stops there and says why.
 Untick *Board can be folded* for a rigid board: folds that would bend it are then refused.

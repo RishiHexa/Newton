@@ -139,6 +139,55 @@ def test_any_angle_then_axis_folds():
     assert new.ok and new.plan["steps"][1]["a"], new.error
 
 
+def test_drawn_straight_line_folds_like_the_other_straight_folds():
+    """Drawn parallel to an edge, a line stays on the exact grid engine and equals a flap of the same depth."""
+    for side, line in (("right", {"a": [700, 0], "b": [700, 800], "flip": "R"}),
+                       ("left", {"a": [300, 0], "b": [300, 800], "flip": "L"}),
+                       ("left", {"a": [300, 800], "b": [300, 0], "flip": "R"}),        # drawn the other way round
+                       ("back", {"a": [0, 500], "b": [1000, 500], "flip": "L"}),
+                       ("front", {"a": [0, 300], "b": [1000, 300], "flip": "R"})):
+        a = run(["board", dict(line, kind="line"), {"kind": "wrap", "axis": "x", "method": "fold"}], bend=1.0)
+        b = run(["board", {"kind": "flap", "side": side, "depth": 300}, {"kind": "wrap", "axis": "x", "method": "fold"}],
+                bend=1.0)
+        assert a.ok and b.ok and a.packet.free is None, (side, a.error, b.error)
+        assert a.bbox == b.bbox and np.array_equal(a.states[-1]["pos"], b.states[-1]["pos"]), side
+        assert side in fp.describe(dict(line, kind="line")), side
+
+
+def test_hand_drawn_lines_are_tidied():
+    box, board = (0, 1000, 0, 800), (400, 600, 250, 550)
+
+    def snap(a, b, **k):
+        return fp.snap_line(a, b, box, board, 10, 20, **k)
+    assert snap((702, 5), (697, 790)) == ([700, 5], [700, 790])              # almost upright: upright, on the grid
+    assert snap((-30, 409), (1040, 415)) == ([-30, 400], [1040, 400])        # near the middle of the cloth
+    assert snap((588, 5), (590, 790))[0][0] == 600                           # near the board's edge
+    assert snap((985, 510), (690, 790)) == ([985, 510], [690, 790])          # a real angle stays as drawn
+    assert snap((8, 790), (990, 12)) == ([0, 800], [1000, 0])                # ends catch the corners
+    a, b = snap((900, 800), (1005, 690), step15=True)
+    assert abs((a[1] - b[1]) - (b[0] - a[0])) < 0.05                         # 45 degrees
+    assert snap((5, 5), (5, 5)) is None
+    assert fp.straight({"a": [0, 5], "b": [9, 6], "flip": "L"}) is None
+    for r in (run(["board"]), run(["board", {"kind": "line", "a": [900, 800], "b": [1000, 700], "flip": "L"}])):
+        cloth, b = fp.flat_box(r.states[1], 10.0)
+        near(cloth, box)
+        near(b, board)
+
+
+def test_a_whole_run_of_drawn_folds_is_saved():
+    """Blank run, three drawn lines (one angled) and the board: the file gives the same packet."""
+    p = fp.blank_plan(plan(["board"]))
+    assert p["steps"] == [] and fp.PlanRun(p).finish().ok
+    p["steps"] = [{"kind": "line", "a": [500, 0], "b": [500, 800], "flip": "R"}, {"kind": "board"},
+                  {"kind": "line", "a": [0, 600], "b": [500, 600], "flip": "L"},
+                  {"kind": "line", "a": [400, 0], "b": [500, 100], "flip": "R"}]
+    with tempfile.TemporaryDirectory() as d:
+        fp.save_plan(p, os.path.join(d, "x.json"))
+        q = fp.load_plan(os.path.join(d, "x.json"))
+    a, b = fp.PlanRun(p).finish(), fp.PlanRun(q).finish()
+    assert a.ok and a.bbox == b.bbox, (a.error, a.bbox, b.bbox)
+
+
 def test_messages_name_the_step_and_keep_earlier_states():
     r = run([{"kind": "edge", "side": "left"}, "board"])
     fails(r, 0, "after 'Place the board'")

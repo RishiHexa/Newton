@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
@@ -35,6 +36,7 @@ from fold_line import flip_side_counts, line_frame  # noqa: E402
 from view_fold import _clip_halfplane, _clip_line_to_rect, box_edges, grid_indices, vertex_normals  # noqa: E402
 
 MM = 1e-3
+MY_RUNS = os.path.join(os.path.dirname(HERE), "plans", "my-runs")      # runs saved from the app
 UNITS = {"mm": (1.0, 1), "cm": (10.0, 2), "in": (25.4, 2)}     # mm per unit, decimals
 
 INK, MUTED, PANEL, FIELD, LINE = "#18232E", "#566676", "#F6F8FA", "#FFFFFF", "#CDD6DE"
@@ -284,8 +286,13 @@ def top_view(st: dict, res: float):
 
 class App:
     def __init__(self, viewer, plan: dict, path: str | None = None):
-        self.run_i, self.run_key = 0, ("", None)      # ready-made run chosen last; cache for which_run()
-        self.v, self.path = viewer, path
+        self.run_key = ("", None)       # cache for which_run()
+        self.v = viewer
+        self.doc, self.paths, self.saves = 0, {0: path}, {0: json.dumps(plan)}   # per opened plan: file, saved text
+        self.home = (json.dumps(fp.normalise(fp.RUNS[0][1]())), None)      # what Reset goes back to: plan, file
+        self.drawing, self.tool, self.draft = False, "line", None    # 2D drawing: on?, tool, fold line not yet folded
+        self.draft_on = None                                         # the state the draft was drawn on
+        self.mine = self.list_runs()
         self.unit = "mm"
         self.undo, self.redo = [], []
         self.sel = None                 # selected step, or None = follow the finished packet
@@ -302,9 +309,18 @@ class App:
         self.run = self.pending = self.clean = None
         self.clean_note = ("", False)      # result of "Make a clean fold", failed?
         self.plan = plan
-        self.last = self.saved = json.dumps(plan)
+        self.last = json.dumps(plan)
         self.due = time.time() + 0.3    # time of the next recompute (0 = nothing to do); first paint the window
         self.scroll_to = None
+        self.last_doc = 0               # each undo entry knows its file, so Save never writes to another run's
+
+    @property
+    def path(self):
+        return self.paths.get(self.doc)
+
+    @property
+    def unsaved(self) -> bool:
+        return json.dumps(self.plan) != self.saves.get(self.doc)
 
     # ---------------------------------------------------------------- units and text
     def num(self, mm: float, dec: int | None = None) -> str:
@@ -331,10 +347,10 @@ class App:
         now = json.dumps(self.plan)
         if now == self.last:
             return
-        self.undo.append(self.last)
+        self.undo.append((self.last, self.last_doc))
         del self.undo[:-200]
         self.redo.clear()
-        self.last = now
+        self.last, self.last_doc = now, self.doc
         self._restart()
 
     def _restart(self):
@@ -344,18 +360,29 @@ class App:
 
     def step_history(self, src: list, dst: list):
         if src:
-            dst.append(self.last)
-            self.last = src.pop()
+            dst.append((self.last, self.last_doc))
+            self.last, self.last_doc = src.pop()
+            self.doc = self.last_doc
             self.plan = json.loads(self.last)
             self.sel = None if self.sel is None or self.sel >= len(self.plan["steps"]) else self.sel
             self.edit.clear()
             self._restart()
 
-    def set_plan(self, plan: dict, path: str | None):
-        self.plan, self.path, self.sel, self.vi = plan, path, None, None
+    def set_plan(self, plan: dict, path: str | None, home: bool = True):
+        """Show another plan. home: Reset comes back to it."""
+        self.doc = max(self.paths) + 1
+        self.paths[self.doc], self.saves[self.doc] = path, json.dumps(plan)
+        self.plan, self.sel, self.vi, self.draft = plan, None, None, None
         self.edit.clear()
         self.changed()
-        self.saved = json.dumps(plan)
+        self.last_doc = self.doc
+        if home:
+            self.home = json.dumps(plan), path
+
+    def new_run(self):
+        """An empty sequence on the present sheet, ready to draw the first fold."""
+        self.set_plan(fp.blank_plan(self.plan), None)
+        self.drawing, self.tool = True, "line"
 
     def tick(self):
         """Work between frames: recompute (one fold at a time), watch the file dialog."""
@@ -431,8 +458,40 @@ class App:
         except OSError as ex:
             self.say(f"Could not save: {ex}", True)
             return
-        self.path, self.saved = path, json.dumps(self.plan)
-        self.say(f"Saved {os.path.basename(path)}")
+        self.paths[self.doc], self.saves[self.doc] = path, json.dumps(self.plan)
+        self.home = json.dumps(self.plan), path
+        self.mine = self.list_runs()
+        self.say(f"Saved {os.path.relpath(path, os.path.dirname(HERE)) if path.startswith(MY_RUNS) else os.path.basename(path)}")
+
+    def list_runs(self) -> list[tuple]:
+        """(name, file) of the runs saved from the app."""
+        out = []
+        for f in sorted(os.listdir(MY_RUNS)) if os.path.isdir(MY_RUNS) else []:
+            if f.lower().endswith(".json"):
+                try:
+                    out.append((fp.load_plan(os.path.join(MY_RUNS, f))["name"], os.path.join(MY_RUNS, f)))
+                except fp.PlanError as ex:
+                    print(ex, file=sys.stderr)
+        return out
+
+    def save_run(self):
+        """Save to the plan's own file, or as a new one of My runs. Never overwrites another run."""
+        if self.path:
+            self.save(self.path)
+            return
+        try:
+            os.makedirs(MY_RUNS, exist_ok=True)
+        except OSError as ex:
+            self.say(f"Could not save: {ex}", True)
+            return
+        name, n = self.plan["name"].strip() or "My run", 1
+        taken = {q.lower() for q, _ in self.mine}
+        self.plan["name"] = name
+        while self.plan["name"].lower() in taken or os.path.exists(os.path.join(MY_RUNS, self.slug() + ".json")):
+            n += 1
+            self.plan["name"] = f"{name} {n}"
+        self.last = json.dumps(self.plan)
+        self.save(os.path.join(MY_RUNS, self.slug() + ".json"))
 
     def ask_file(self, kind: str):
         from imgui_bundle import portable_file_dialogs as pfd
@@ -866,7 +925,7 @@ class App:
         F = ig.WindowFlags_
         flags = F.no_decoration | F.no_move | F.no_saved_settings | F.no_bring_to_front_on_focus
         ready = self.run is not None and bool(self.run.states)
-        if ready:
+        if ready and not self.drawing:
             self.dimension_labels()
 
         def panel(name, x, y, w, h, body, pad=(16, 14), extra=0):
@@ -887,12 +946,16 @@ class App:
                   F.horizontal_scrollbar)
             panel("stepper", left + s, H - strip - bar, W - left - right - 2 * s, bar, self.ui_stepper, (12, 10),
                   F.no_scrollbar)
-            panel("views", left + 14 * s, top + 14 * s, min(620 * s, W - left - right - 28 * s), 40 * s, self.ui_views, (0, 0),
-                  F.no_background | F.no_scrollbar)
+            if self.drawing:
+                panel("draw", left + s, top + s, W - left - right - 2 * s, H - strip - bar - top - 2 * s, self.ui_draw,
+                      (16, 12), F.no_scrollbar)
+            else:
+                panel("views", left + 14 * s, top + 14 * s, min(640 * s, W - left - right - 28 * s), 40 * s,
+                      self.ui_views, (0, 0), F.no_background | F.no_scrollbar)
         if not io.want_text_input:
             for chord, act in ((ig.Key.z, lambda: self.step_history(self.undo, self.redo)),
                                (ig.Key.y, lambda: self.step_history(self.redo, self.undo)),
-                               (ig.Key.s, lambda: self.save(self.path) if self.path else self.ask_file("save")),
+                               (ig.Key.s, self.save_run),
                                (ig.Key.o, lambda: self.ask_file("open"))):
                 if io.key_ctrl and ig.is_key_pressed(chord, False):
                     act()
@@ -918,8 +981,11 @@ class App:
         if self.button("Open", tip="Open a saved plan (Ctrl+O)"):
             self.ask_file("open")
         ig.same_line()
-        if self.button("Save", tip="Save this plan (Ctrl+S)"):
-            self.save(self.path) if self.path else self.ask_file("save")
+        if self.button("Save", tip="Save to this run's file, or as a new one of My runs (Ctrl+S)"):
+            self.save_run()
+        ig.same_line()
+        if self.button("Save as", tip="Choose the file and folder"):
+            self.ask_file("save")
         ig.same_line()
         if self.button("Undo", enabled=bool(self.undo), tip="Ctrl+Z"):
             self.step_history(self.undo, self.redo)
@@ -927,8 +993,8 @@ class App:
         if self.button("Redo", enabled=bool(self.redo), tip="Ctrl+Y"):
             self.step_history(self.redo, self.undo)
         ig.same_line()
-        if self.button("Reset", tip="Back to the ready-made run you chose last. Undo brings your changes back."):
-            self.set_plan(fp.normalise(fp.RUNS[self.run_i][1]()), None)
+        if self.button("Reset", tip="Back to the run you opened or saved last. Undo brings your changes back."):
+            self.set_plan(json.loads(self.home[0]), self.home[1], home=False)
         text, t0, bad = self.toast
         if text and time.time() - t0 < (12 if bad else 6):
             ig.same_line(0, 18 * s)
@@ -962,8 +1028,22 @@ class App:
             if i % 2:
                 ig.same_line()
             if self.button(name, i == now, w=w, tip=tip) and i != now:
-                self.run_i = i
                 self.set_plan(fp.normalise(make()), None)
+        ig.dummy((0, 4 * s))
+        self.heading("My runs")
+        if self.button("New run", w=w, tip="Start with a flat sheet and draw every fold yourself"):
+            self.new_run()
+        ig.same_line()
+        dirty = self.unsaved and bool(self.plan["steps"])
+        if self.button("Save run", dirty, enabled=dirty or (not self.path and bool(self.plan["steps"])), w=w,
+                       tip="Keep this sheet, board and sequence under the name in the top bar (Ctrl+S)"):
+            self.save_run()
+        for i, (name, path) in enumerate(self.mine):
+            if i % 2:
+                ig.same_line()
+            if self.button(f"{name}##{path}", path == self.path, w=w, tip=name) and path != self.path:
+                self.open(path)
+                break
         P = self.plan
         ig.dummy((0, 4 * s))
         self.heading("Sheet")
@@ -1165,16 +1245,10 @@ class App:
             st["axis"] = self.seg("axis", [("x", "Left and right"), ("y", "Front and back")], st["axis"])
             st["method"] = self.seg("method", [("fold", "Fold flaps over"), ("roll", "Roll the board")], st["method"])
         if k == "line":
-            self.text("Draw the line on the top view, or type two points.", MUTED, size=14)
-            if st["a"] is not None:
-                q = (full - 3 * ig.get_style().item_spacing.x) / 4
-                for n, key in enumerate("ab"):
-                    for ax in (0, 1):
-                        if n or ax:
-                            ig.same_line()
-                        v = self.number(f"pt{i}{key}{ax}", st[key][ax], "", unit_k, dec, q)
-                        if v != st[key][ax]:
-                            st[key] = [v if a == ax else st[key][a] for a in (0, 1)]
+            self.text("Draw the line on the top view, or type its position.", MUTED, size=14)
+            j = self.state_of(i - 1)
+            if st["a"] is not None and j is not None:
+                self.line_fields(f"pt{i}", st, self.run.states[j], full)
                 if self.button("Move the other side instead"):
                     st["flip"] = "R" if st["flip"] == "L" else "L"
         if "times" in st:
@@ -1315,7 +1389,8 @@ class App:
             if r.packet.eased:
                 self.text(f"Up to {self.fmt(max(map(abs, r.packet.eased)))} of cloth is eased into or out of a fold, "
                           "so the last flap ends at the edge.", MUTED, size=14)
-            if r.packet.free is None and r.packet.press and r.packet.has_board and now is None:
+            if r.packet.free is None and r.packet.press and r.packet.has_board and now is None \
+                    and not any(q["kind"] == "line" for q in r.plan["steps"]):
                 if getattr(r, "slope", None) is None:
                     r.slope = max(fp.uneven(r))
                 if r.slope > 0:
@@ -1329,6 +1404,165 @@ class App:
             self.ui_top_view()
             ig.dummy((0, 6 * s))
 
+    def flat(self, st: dict):
+        """Outlines of the cloth and the board in a state (fp.flat_box), kept with the state."""
+        if "_flat" not in st:
+            st["_flat"] = fp.flat_box(st, self.run.params.res)
+        return st["_flat"]
+
+    def grid(self, st: dict) -> float:
+        """Step for fold line positions: the grid, or 0.5 mm once the packet has an angled fold."""
+        return self.run.params.res if "pile" in st else 0.5
+
+    def canvas(self, base: dict, W: float, Hc: float, name: str, margin: float = 0.10):
+        """A picture area W x Hc showing a state from above. Gives the mapping between millimetres and screen."""
+        ig = self.ig
+        x0, x1, y0, y1, _ = base["bbox_extents_mm"]
+        m = margin * max(x1 - x0, y1 - y0)
+        v = (x0 - m, x1 + m, y0 - m, y1 + m)
+        k = min(W / (v[1] - v[0]), Hc / (v[3] - v[2]))
+        o = ig.get_cursor_screen_pos()
+        cx, cy = o.x + W / 2, o.y + Hc / 2
+        mx, my = (v[0] + v[1]) / 2, (v[2] + v[3]) / 2
+        ig.invisible_button(name, (W, Hc))
+        mp = ig.get_io().mouse_pos
+        seen = (mx - W / 2 / k, mx + W / 2 / k, my - Hc / 2 / k, my + Hc / 2 / k)
+        return SimpleNamespace(o=o, W=W, H=Hc, k=k, view=seen, box=(x0, x1, y0, y1), dl=ig.get_window_draw_list(),
+                               scr=lambda q: ig.ImVec2(cx + (q[0] - mx) * k, cy - (q[1] - my) * k),
+                               mouse=[mx + (mp.x - cx) / k, my - (mp.y - cy) / k])
+
+    def paint_packet(self, c, base: dict, alpha: float, moved=None):
+        """Cloth, board and outline. moved: where the board is being dragged to."""
+        ig, s, dl = self.ig, self.s, c.dl
+
+        def rect(q, col):
+            a, b = c.scr((q[0], q[3])), c.scr((q[1], q[2]))      # whole pixels, so neighbours meet without a seam
+            dl.add_rect_filled((round(a.x), round(a.y)), (round(b.x), round(b.y)), col)
+        dl.add_rect_filled(c.o, (c.o.x + c.W, c.o.y + c.H), self.c("#DCE3E9"), 4 * s)
+        dl.push_clip_rect(c.o, (c.o.x + c.W, c.o.y + c.H), True)
+        cloth, board = top_view(base, self.run.params.res)
+        for q in cloth:
+            g = 1.0 - 0.30 * q[4]
+            rect(q, ig.color_convert_float4_to_u32(ig.ImVec4(g, g, min(1.0, g + 0.02), 1)))
+        for q in [moved] if moved else board:
+            rect(q, self.c(BLUE, 0.75 if moved else alpha))
+        x0, x1, y0, y1 = c.box
+        dl.add_rect(c.scr((x0, y1)), c.scr((x1, y0)), self.c(ORANGE), 0.0, 1.5 * s)
+
+    def paint_line(self, c, line, landing: bool = False):
+        """The fold line with the moving side shaded; landing: also the outline of where that side ends up."""
+        if not line or np.hypot(*np.subtract(line["a"], line["b"])) <= 1e-6:
+            return
+        dl, s = c.dl, self.s
+        x0, x1, y0, y1 = c.box
+        a, u, n, _ = line_frame(line)
+        poly = _clip_halfplane([np.array(q) for q in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))], a, n)
+        if len(poly) >= 3:
+            dl.add_convex_poly_filled([c.scr(q) for q in poly], self.c(MAGENTA, 0.20))
+            if landing:
+                to = [c.scr(q - 2 * float((q - a) @ n) * n) for q in poly]
+                for p, q in zip(to, to[1:] + to[:1]):
+                    dl.add_line(p, q, self.c(MAGENTA, 0.55), 1.2 * s)
+        cut = _clip_line_to_rect(a, u, c.view)
+        if cut:
+            dl.add_line(c.scr(cut[0]), c.scr(cut[1]), self.c(MAGENTA), 2.5 * s)
+
+    def paint_sides(self, c):
+        fs = 13 * self.s
+        for t, x, y in (("Back", 0.5, 0.0), ("Front", 0.5, 1.0), ("Left", 0.0, 0.5), ("Right", 1.0, 0.5)):
+            z = self.measure(self.f_body, fs, t)
+            c.dl.add_text(self.f_body, fs, (c.o.x + 5 * self.s + x * (c.W - z.x - 10 * self.s),
+                                            c.o.y + 2 * self.s + y * (c.H - z.y - 4 * self.s)), self.c(MUTED), t)
+        c.dl.pop_clip_rect()
+
+    def on_line(self, c, line) -> bool:
+        """Is the mouse on this fold line?"""
+        if not line or line["a"] is None or np.hypot(*np.subtract(line["a"], line["b"])) <= 1e-6:
+            return False
+        a, _, n, _ = line_frame(line)
+        return abs(float((np.array(c.mouse) - a) @ n)) * c.k < 7 * self.s
+
+    def dragged_line(self, c, d: dict, base: dict):
+        """The fold line a drag makes: the old line moved sideways if the drag began on it, else a new line.
+        None while the mouse has hardly moved."""
+        (box, board), g, near = self.flat(base), self.grid(base), 6 * self.s / c.k
+        by = np.subtract(c.mouse, d["from"])
+        if np.hypot(*by) * c.k <= (3 if d["old"] else 8) * self.s:
+            return None
+        if d["old"]:
+            q = copy.deepcopy(d["old"])
+            a, _, n, _ = line_frame(q)
+            st = fp.straight(q)
+            if st:
+                q["a"][st[0]] = q["b"][st[0]] = round(fp.snap_pos(st[0], st[1] + float(by[st[0]]), box, board, g, near), 2)
+            else:
+                for key in "ab":
+                    q[key] = [round(float(t), 2) for t in np.add(q[key], float(by @ n) * n)]
+            return q
+        got = fp.snap_line(d["from"], c.mouse, box, board, g, near, self.ig.get_io().key_shift)
+        if got is None:
+            return None
+        q = {"a": got[0], "b": got[1], "flip": "L"}
+        nl, nr = flip_side_counts(base["pos"][:, :2], q)
+        q["flip"] = "L" if 0 < nl <= nr or nr == 0 else "R"      # the smaller part moves
+        return q
+
+    def dragged_board(self, c, d: dict, before: dict):
+        """Move the board with the mouse on the cloth it lies on. Returns its outline."""
+        b, e, snap = self.plan["board"], before["bbox_extents_mm"], self.run.params.res
+        size = fp.board_size(self.plan)
+        for ax, key in enumerate(("left", "front")):
+            room = max(0.0, e[2 * ax + 1] - e[2 * ax] - size[ax])
+            b[key] = float(np.clip(round((d["off"][ax] + c.mouse[ax] - d["from"][ax]) / snap) * snap, 0.0, room))
+        b["dx"] = b["dy"] = 0.0
+        x, y = e[0] + b["left"], e[2] + b["front"]
+        return x, x + size[0], y, y + size[1]
+
+    def start_drag(self, c, where: str, kind: str, step: int, before: dict, line=None):
+        e = before["bbox_extents_mm"]
+        self.drag = {"on": where, "kind": kind, "from": c.mouse, "step": step,
+                     "old": copy.deepcopy(line) if self.on_line(c, line) else None,
+                     "off": self.board_pos((e[1] - e[0], e[3] - e[2]))}
+
+    def line_fields(self, key: str, q: dict, base: dict, width: float, cols: int = 2):
+        """Type a fold line's position, measured from the left and front edges of the packet, and its angle."""
+        ig, box = self.ig, self.flat(base)[0]
+        u, dec = UNITS[self.unit]
+        st, org = fp.straight(q), (box[0], box[2])
+        cells = [("a", st[0], ("From left edge", "From front edge")[st[0]])] if st else \
+            [(p, ax, f"{('Start', 'End')[p == 'b']}, {('left', 'front')[ax]}") for p in "ab" for ax in (0, 1)]
+        gap = ig.get_style().item_spacing.x
+        w = (width - gap * (cols - 1)) / cols
+        for i, (p, ax, label) in enumerate(cells):
+            self.column(i % cols, w)
+            self.text(label, MUTED, size=14, wrap=False)
+            old = q[p][ax] - org[ax]
+            v = self.number(f"{key}{p}{ax}", old, self.unit, u, dec, w)
+            self.column_end()
+            if v != old:
+                v += org[ax]
+                if st:
+                    g = self.grid(base)
+                    q["a"][ax] = q["b"][ax] = round(round(v / g) * g, 2)
+                else:
+                    q[p][ax] = round(v, 2)
+        self.column(len(cells) % cols, w)
+        self.text("Angle", MUTED, size=14, wrap=False)
+        d = np.subtract(q["b"], q["a"])
+        raw = round(math.degrees(math.atan2(d[1], d[0])), 2)
+        old = raw % 180
+        v = self.number(f"{key}angle", old, "\u00b0", 1.0, 1, w)
+        self.column_end()
+        if v != old and np.hypot(*d) > 1e-6:      # turn it about its middle
+            t, m = math.radians(raw + v - old), np.add(q["a"], q["b"]) / 2
+            h = np.hypot(*d) / 2 * np.array([math.cos(t), math.sin(t)])
+            if abs((v + 45) % 90 - 45) < 0.01:     # exactly level or upright, whatever the rounding
+                h[int(abs(h[0]) > abs(h[1]))] = 0.0
+            q["a"], q["b"] = ([round(float(x), 2) for x in e] for e in (m - h, m + h))
+            st, g = fp.straight(q), self.grid(base)
+            if st:
+                q["a"][st[0]] = q["b"][st[0]] = round(round(st[1] / g) * g, 2)
+
     def ui_top_view(self):
         """The packet from above. Shows the fold line of the selected state on the packet BEFORE that fold.
         Drag the board to place it, drag a flap's fold line, or draw a new line."""
@@ -1341,106 +1575,165 @@ class App:
         kind = st["kind"] if st else None
         base = r.states[self.view_i - 1] if rec else cur
         self.heading("Top view")
-        hint = {"board": "Drag the board to place it.", "line": "Drag to draw the fold line. Shift keeps to 15\u00b0.",
-                "flap": "Drag the fold line to change the flap."}.get(kind) if self.sel is not None else None
+        hint = {"board": "Drag the board to place it.", "flap": "Drag the fold line to change the flap.",
+                "line": "Drag the line to move it, or draw a new one. Shift keeps to 15\u00b0."
+                }.get(kind) if self.sel is not None else None
         self.text(hint or ("Before this fold. The shaded side moves." if rec else "Blue shows the board."), MUTED, size=14)
         W = ig.get_content_region_avail().x
-        x0, x1, y0, y1, _ = base["bbox_extents_mm"]
-        m = 0.10 * max(x1 - x0, y1 - y0)
-        v = (x0 - m, x1 + m, y0 - m, y1 + m)
-        Hc = W * 0.92
-        k = min(W / (v[1] - v[0]), Hc / (v[3] - v[2]))
-        o = ig.get_cursor_screen_pos()
-        cx, cy = o.x + W / 2, o.y + Hc / 2
-        mx, my = (v[0] + v[1]) / 2, (v[2] + v[3]) / 2
-
-        def scr(q):
-            return ig.ImVec2(cx + (q[0] - mx) * k, cy - (q[1] - my) * k)
-
-        def rect(q, col, **kw):
-            a, b = scr((q[0], q[3])), scr((q[1], q[2]))      # whole pixels, so neighbours meet without a seam
-            dl.add_rect_filled((round(a.x), round(a.y)), (round(b.x), round(b.y)), col, **kw)
-        ig.invisible_button("##top", (W, Hc))
-        mp = ig.get_io().mouse_pos
-        mouse = [mx + (mp.x - cx) / k, my - (mp.y - cy) / k]
+        c = self.canvas(base, W, W * 0.92, "##top")
         live = self.sel is not None and kind in ("board", "line", "flap") and not self.busy()
+        before = cur if failed or not self.view_i else r.states[self.view_i - 1]
         if ig.is_item_hovered() and live:
             ig.set_mouse_cursor(ig.MouseCursor_.hand)
         if ig.is_item_activated() and live:
-            e = (r.states[self.view_i - 1] if self.view_i and not failed else cur)["bbox_extents_mm"]
-            self.drag = {"kind": kind, "from": mouse, "step": step, "off": self.board_pos((e[1] - e[0], e[3] - e[2]))}
-        d = self.drag
-        snap = r.params.res
+            self.start_drag(c, "top", kind, step, before, st if kind == "line" else None)
+        d = self.drag if self.drag and self.drag["on"] == "top" else None
+        moved = None
         if d and d["step"] == step and st:
             if kind == "board":
-                b = self.plan["board"]
-                bw, bl = fp.board_size(self.plan)
-                e = r.states[self.view_i - 1]["bbox_extents_mm"] if not failed else cur["bbox_extents_mm"]
-                for ax, (key, size) in enumerate((("left", bw), ("front", bl))):
-                    room = max(0.0, e[2 * ax + 1] - e[2 * ax] - size)
-                    b[key] = float(np.clip(round((d["off"][ax] + mouse[ax] - d["from"][ax]) / snap) * snap, 0.0, room))
-                b["dx"] = b["dy"] = 0.0
-                c0, c1 = e[0] + b["left"], e[2] + b["front"]
-                d["rect"] = (c0, c0 + bw, c1, c1 + bl)
+                moved = self.dragged_board(c, d, before)
             elif kind == "line":
-                a, q = d["from"], mouse
-                vec = np.subtract(q, a)
-                if ig.get_io().key_shift:
-                    ang = math.radians(15 * round(math.degrees(math.atan2(vec[1], vec[0])) / 15))
-                    vec = np.array([math.cos(ang), math.sin(ang)]) * np.hypot(*vec)
-                if np.hypot(*vec) * k > 8 * s:
-                    st["a"], st["b"] = [round(t, 1) for t in a], [round(float(t), 1) for t in np.add(a, vec)]
-                    nl, nr = flip_side_counts(base["pos"][:, :2], st)
-                    st["flip"] = "L" if 0 < nl <= nr or nr == 0 else "R"      # the smaller part moves
+                st.update(self.dragged_line(c, d, base) or {})
             else:
-                axis, far = fp.SIDES[st["side"]]
-                lo, hi = (x0, x1) if axis == 0 else (y0, y1)
-                depth = float(np.clip(hi - mouse[axis] if far else mouse[axis] - lo, snap, hi - lo - snap))
+                snap, (axis, far) = r.params.res, fp.SIDES[st["side"]]
+                lo, hi = c.box[2 * axis:][:2]
+                depth = float(np.clip(hi - c.mouse[axis] if far else c.mouse[axis] - lo, snap, hi - lo - snap))
                 st["depth"] = round(100 * depth / (hi - lo), 1) if st["pct"] else round(depth / snap) * snap
-                pos = hi - depth if far else lo + depth
-                rec = {"axis": axis, "pos": pos, "far": far}
-        # draw
-        dl = ig.get_window_draw_list()
-        dl.add_rect_filled(o, (o.x + W, o.y + Hc), self.c("#DCE3E9"), 4 * s)
-        dl.push_clip_rect(o, (o.x + W, o.y + Hc), True)
-        cloth, board = top_view(base, r.params.res)
-        for q in cloth:
-            g = 1.0 - 0.30 * q[4]
-            rect(q, ig.color_convert_float4_to_u32(ig.ImVec4(g, g, min(1.0, g + 0.02), 1)))
-        if d and d.get("rect"):
-            rect(d["rect"], self.c(BLUE, 0.75))
-        else:
-            for q in board:
-                rect(q, self.c(BLUE, 0.75 if kind == "board" and not rec else 0.35))
-        dl.add_rect(scr((x0, y1)), scr((x1, y0)), self.c(ORANGE), 0.0, 1.5 * s)
-        line = None
+                rec = {"axis": axis, "pos": hi - depth if far else lo + depth, "far": far}
+        self.paint_packet(c, base, 0.75 if kind == "board" and not rec else 0.35, moved)
+        line, (x0, x1, y0, y1) = None, c.box
         if kind == "line" and st["a"] is not None and (rec or failed or d):
             line = {"a": st["a"], "b": st["b"], "flip": st["flip"]}
         elif rec and "axis" in rec:
             ax, far = rec["axis"], rec["far"]
             line = {"a": [rec["pos"], y0], "b": [rec["pos"], y1], "flip": "R" if far else "L"} if ax == 0 else \
                 {"a": [x0, rec["pos"]], "b": [x1, rec["pos"]], "flip": "L" if far else "R"}
-        if line and np.hypot(*np.subtract(line["a"], line["b"])) > 1e-6:
-            a, u, n, _ = line_frame(line)
-            poly = _clip_halfplane([np.array(q) for q in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))], a, n)
-            if len(poly) >= 3:
-                dl.add_convex_poly_filled([scr(q) for q in poly], self.c(MAGENTA, 0.20))
-            cut = _clip_line_to_rect(a, u, v)
-            if cut:
-                dl.add_line(scr(cut[0]), scr(cut[1]), self.c(MAGENTA), 2.5 * s)
-        fs = 13 * s
-        for t, x, y in (("Back", 0.5, 0.0), ("Front", 0.5, 1.0), ("Left", 0.0, 0.5), ("Right", 1.0, 0.5)):
-            z = self.measure(self.f_body, fs, t)
-            dl.add_text(self.f_body, fs, (o.x + 5 * s + x * (W - z.x - 10 * s), o.y + 2 * s + y * (Hc - z.y - 4 * s)),
-                        self.c(MUTED), t)
-        dl.pop_clip_rect()
+        self.paint_line(c, line)
+        self.paint_sides(c)
         if d and not ig.is_item_active():
             self.drag = None
             self.changed()
 
+    # ---------------------------------------------------------------- centre: drawing folds on the cloth
+    def draw_spot(self):
+        """Where a drawn fold goes: (place in the sequence, "", None). If it cannot be drawn on the state on screen:
+        (None, why, (button, action))."""
+        r = self.run
+        if self.busy():
+            return None, "Folding", None
+        step, n = r.states[self.view_i]["step"], len(r.states)
+        if r.error and (self.sel is None and self.vi is None or self.sel is not None and self.sel >= r.error[0]):
+            i = r.error[0]
+            return None, f"Step {i + 1} cannot be folded. {r.error[1]}", ("Remove this step", lambda: self.remove(i))
+        if self.view_i + 1 < n and r.states[self.view_i + 1]["step"] == step:
+            return None, f"This is in the middle of step {step + 1}.", ("Go to its end", lambda: self.select(step))
+        return step + 1, "", None
+
+    def insert(self, at: int, st: dict):
+        """Put a step into the sequence and look at the packet it gives, ready for the next one."""
+        steps = self.plan["steps"]
+        steps.insert(at, st)
+        self.sel = None if at == len(steps) - 1 else at
+        self.draft = None
+        self.changed()
+
+    def ui_draw(self):
+        """Define a run by drawing: the packet from above, a fold line on it, then Fold, and so on."""
+        ig, s, r = self.ig, self.s, self.run
+        steps, base = self.plan["steps"], r.states[self.view_i]
+        at, why, fix = self.draw_spot()
+        if self.draft_on is not base:
+            self.draft, self.draft_on = None, base
+        on_board = bool(at) and steps[at - 1]["kind"] == "board"
+        tool = self.tool if on_board else "line"
+        # what to do now
+        self.heading("Draw folds")
+        has = any(q["kind"] == "board" for q in steps)
+        self.right(((0 if has else 128 + 8) + (210 + 8 if on_board else 0) + 80) * s)
+        if not has:
+            if self.button("Place the board", enabled=at is not None, w=128 * s, tip="Put the board on the cloth at this point"):
+                self.tool = "board"
+                self.insert(at, fp.new_step("board"))
+                at = None
+            ig.same_line()
+        if on_board:
+            self.tool = tool = self.seg("tool", [("board", "Move board"), ("line", "Draw fold")], tool, 210 * s)
+            ig.same_line()
+        if self.button("Done", w=80 * s, tip="Back to the 3D view"):
+            self.drawing, self.draft, self.redraw = False, None, True
+        if why:
+            self.text(why, RED if fix and r.error else MUTED, size=15)
+        elif tool == "board":
+            self.text("Drag the board to where it goes. Then choose Draw fold.", MUTED, size=15)
+        elif self.draft:
+            self.text("The shaded side folds over to the outline. Click a side to move that one. Drag the line to shift it.",
+                      MUTED, size=15)
+        else:
+            self.text(f"Drag across the cloth to draw the line for step {(at or 0) + 1}. Shift keeps to 15\u00b0.", MUTED, size=15)
+        # the picture
+        room = ig.get_content_region_avail()
+        narrow = room.x < 760 * s               # the buttons then get a row of their own
+        c = self.canvas(base, room.x, max(120 * s, room.y - (100 if narrow else 62) * s),
+                        "##draw", 0.06)
+        ok = at is not None
+        before = r.states[max(self.view_i - 1, 0)]
+        if ig.is_item_hovered() and ok:
+            ig.set_mouse_cursor(ig.MouseCursor_.resize_all if tool == "line" and self.on_line(c, self.draft)
+                                else ig.MouseCursor_.hand)
+        if ig.is_item_activated() and ok:
+            self.start_drag(c, "draw", tool, at, before, self.draft)
+        d, moved = self.drag if self.drag and self.drag["on"] == "draw" else None, None
+        if d and d["kind"] == "board" and ok:
+            moved = self.dragged_board(c, d, before)
+        elif d and ok:
+            q = self.dragged_line(c, d, base)
+            if q:
+                self.draft, d["made"] = q, True
+        self.paint_packet(c, base, 0.6, moved)
+        self.paint_line(c, self.draft, True)
+        self.paint_sides(c)
+        if d and not ig.is_item_active():
+            self.drag = None
+            if d["kind"] == "line" and not d.get("made") and not d["old"] and self.draft:      # a click: that side moves
+                a, _, n, _ = line_frame(self.draft)
+                if float((np.array(c.mouse) - a) @ n) < 0:
+                    self.draft["flip"] = "R" if self.draft["flip"] == "L" else "L"
+            self.changed()
+        # exact position, and fold
+        if not self.draft:
+            for key in [q for q in self.edit if q.startswith("draft")]:
+                del self.edit[key]
+            if fix and self.button(fix[0], True):
+                fix[1]()
+            return
+        ig.dummy((0, 1 * s))
+        w = ig.get_content_region_avail().x
+        p = ig.get_cursor_pos()
+        self.line_fields("draft", self.draft, base, w if narrow else w - 300 * s, 5)
+        good = np.hypot(*np.subtract(self.draft["a"], self.draft["b"])) > 1e-6 and \
+            min(flip_side_counts(base["pos"][:, :2], self.draft)) > 0
+        ig.set_cursor_pos((p.x + w - 278 * s, p.y + (58 if narrow else 20) * s))
+        if self.button("Other side", w=94 * s, tip="Move the part on the other side of the line instead"):
+            self.draft["flip"] = "R" if self.draft["flip"] == "L" else "L"
+        ig.same_line()
+        clear = self.button("Clear", w=68 * s, tip="Esc")
+        ig.same_line()
+        fold = self.button("Fold", True, enabled=ok and good, w=100 * s,
+                           tip="Enter" if good else "The line does not cross the cloth")
+        if not ig.get_io().want_text_input:
+            clear |= ig.is_key_pressed(ig.Key.escape, False)
+            fold |= ok and good and (ig.is_key_pressed(ig.Key.enter, False) or ig.is_key_pressed(ig.Key.keypad_enter, False))
+        if fold and self.drag is None:
+            self.insert(at, {"kind": "line", **copy.deepcopy(self.draft)})
+        elif clear:
+            self.draft = None
+
     # ---------------------------------------------------------------- centre
     def ui_views(self):
         ig, s = self.ig, self.s
+        if self.button("Draw folds", True, tip="Draw fold lines on the cloth, seen from above"):
+            self.drawing, self.shown, self.redraw = True, None, True
+        ig.same_line(0, 10 * s)
         v = self.seg("view", [("iso", "3D"), ("top", "Top"), ("front", "Front"), ("side", "Side")], None, 236 * s)
         if v:
             self.frame(v)
@@ -1454,7 +1747,7 @@ class App:
             ig.same_line(0, 6 * s)
             if self.button("Again", tip="Loosen the cloth and let it settle once more"):
                 self.start_cloth()
-        elif self.button("Turn into cloth", True, enabled=not self.busy() and bool(self.run.states),
+        elif self.button("Turn into cloth", enabled=not self.busy() and bool(self.run.states),
                          tip="Make this fold soft cloth, loosen it and watch it settle"):
             self.start_cloth()
 

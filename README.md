@@ -100,8 +100,25 @@ back end over them.
   The fold line may only cross one of the runs.
 - A set keeps the names of the run files, not copies. Save a change to a run, open the set again, and it follows.
 - *Colour items* shows each run in its own colour, stiffeners blue. *Turn into cloth* takes 15 to 30 s for a full set.
-- The height is the sum of the runs as folded, so it is loose. The settled height is lower. The paper sleeve of the
-  video is not included.
+- The height is the sum of the runs as folded, so it is loose. The settled height is lower.
+- *Press the pile* takes the air out by hand before the set is closed. Looseness 1 means the layers lie on each other.
+- *Close an end tight* folds an end of the first run up the side of the pile and over it, without a loop of air. *Fold a
+  flap* and *Fold in half* still go around in a wide curve, as in *152TC set*.
+- *Open the end again* undoes the last fold of the first run, right after it is placed. *Distance* places a run a set
+  number of mm from the front end.
+- *300TC set* follows `reference_video/300TC.mp4` from 2:39: one end of the flat sheet is opened, the pillowcases and
+  the fitted sheet go on it, that end goes over them, and the end that stayed folded covers all of it. Nothing is
+  pressed. Fold depths, cloth thickness (0.35 mm) and stiffener (190 x 640 mm) are estimates. The fabric bag, side
+  stiffeners and paper band are left out.
+- *See through* shows the stiffener solid. *Natural drape* under *Cloth and accuracy* makes *Turn into cloth* sink the
+  layers to the cloth's own thickness and softens cloth without a stiffener. It is on for the 300TC runs only.
+- *Put on the sleeve* is the last step: a paper band around the width. Type its inside height, the width of the band and
+  the paper thickness. A pack that is higher is pressed down to it; the finished size includes the paper.
+  - The height is then the one you typed, not a prediction. The app adds what it takes: only air, or a pressure in kPa
+    that squeezes the layers, from the cloth thickness and *Fabric softness*. A sleeve that is too low is refused.
+  - The whole pack goes down evenly, because the stiffener spreads the pressure. Without one, the ends beside the band
+    stand higher in reality. The sleeve fits the width of the pack; it does not make it narrower.
+  - The 80 mm of *152TC set* is an estimate from the video, good to about 75 to 90 mm. Measure a real sleeve.
 
 ## What the number depends on
 
@@ -117,8 +134,8 @@ back end over them.
   add 1 to 2.5 mm of height, so take the size from *Finished size*.
 - `foldbbox/fold_plan.py plan.json --compare DIR` (command line) folds a plan three ways: exact, cloth-like, and with
   Newton cloth physics.
-- *Cloth and accuracy* has four sliders for the live cloth. None of them changes the finished size, which is for the
-  thickness you typed in, under a light hand (1 kPa).
+- *Cloth and accuracy* has four sliders for the live cloth. None of them changes the finished size (softness decides
+  whether a sleeve can close), which is for the thickness you typed in, under a light hand (1 kPa).
   - *Elasticity*: how far the cloth gives when pulled tight while folding. Let go, free ends shrink back towards the
     last fold; cloth held between two folds stays stretched and thinner. Elastic cloth also hangs down sooner.
   - *Packing pressure*: thins every layer under the load on it. Let go and most of the thickness springs back, not all.
@@ -138,7 +155,7 @@ back end over them.
 | `foldbbox/fold_planner.py` | the app (Newton ViewerGL and ImGui) |
 | `foldbbox/fold_plan.py` | plan format, runner and command line: `python foldbbox/fold_plan.py plans/reference-video.json` |
 | `foldbbox/fitted_fold.py` | folds the fitted sheet and pillowcases on their own mesh, and the live cloth of these and of sets |
-| `foldbbox/set_fold.py` | places finished runs on each other and folds them together |
+| `foldbbox/set_fold.py` | places finished runs on each other, folds them together and puts the sleeve on |
 | `foldbbox/fitted_cloth.py` | cuts, sews and settles the fitted sheet; `fitted_152x203x35.npz` is the stored result |
 | `foldbbox/bends.py` | draws folds so that layers never cross |
 | `foldbbox/cloth_sim.py` | the live cloth behind *Turn into cloth* (Warp) |

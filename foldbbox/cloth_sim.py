@@ -128,8 +128,9 @@ def thin(kpa: float, soft: float):
 
 @wp.kernel
 def k_gap(first: wp.array(dtype=wp.vec3), over: wp.array(dtype=float), press: float, peak: float, soft: float,
-          gap: wp.array(dtype=float)):
-    """first: gap at REF_KPA, share of it that is cloth of this layer, share that is cloth of the layer below."""
+          gap: wp.array(dtype=float), air: float):
+    """first: gap at REF_KPA, share of it that is cloth of this layer, share that is cloth of the layer below.
+    air: what is left of the thickness when a sleeve presses the air out, else 1."""
     q = wp.tid()
     g = first[q]
     own = over[q] * LAYER_KPA
@@ -137,6 +138,7 @@ def k_gap(first: wp.array(dtype=wp.vec3), over: wp.array(dtype=float), press: fl
     r = a + RECOVER * (thin(press + own, soft) - a)
     if press >= peak:
         r = thin(press + own, soft)
+    r = r * air
     gap[q] = g[0] * (1.0 + (g[1] + g[2]) * (r - 1.0))
 
 
@@ -445,6 +447,11 @@ class ClothSim:
         if passes % 2:
             wp.copy(b, a)
 
+    air = air_now = 1.0         # see k_gap
+
+    def _ceiling(self):
+        """For a pack in a sleeve, see fitted_fold.py."""
+
     def _together(self):
         """For meshes whose layers do not lie in straight columns, see fitted_fold.py."""
 
@@ -454,12 +461,14 @@ class ClothSim:
         keep = SINK / (SINK + GRAVITY * DT)
         n = self.nc + self.nb
         for _ in range(substeps):
-            if self.want != self.press or self.time == 0.0:
+            if self.want != self.press or self.time == 0.0 or self.air != self.air_now:
+                self.air_now = self.air
                 # the press comes down or lifts over about half a second
                 move = max(0.03 * abs(self.want - self.press), 0.02)
                 self.press += float(np.clip(self.want - self.press, -move, move))
                 self.peak = max(self.peak, self.press)
-                wp.launch(k_gap, len(self.over), [self.first, self.over, self.press, self.peak, self.soft, self.gap],
+                wp.launch(k_gap, len(self.over), [self.first, self.over, self.press, self.peak, self.soft, self.gap,
+                                                      self.air],
                           device=self.dev)
             wp.launch(k_predict, n, [self.x, self.v, self.x0, DT, keep], device=self.dev)
             self._elastic(0, self.nc, self.shape, self.pull, self.passes)
@@ -474,6 +483,7 @@ class ClothSim:
             wp.launch(k_columns, len(self.start) - 1, [self.x, self.order, self.start, self.gap, self.hold,
                                                          SINK * DT * min(4.0 * max(self.press - REF_KPA, 0.0), 40.0)],
                       device=self.dev)
+            self._ceiling()
             self._together()
             wp.launch(k_velocity, n, [self.x, self.x0, self.v, DT, 0.6, 400.0], device=self.dev)
             if self.back is not None and self.time < RECOIL:

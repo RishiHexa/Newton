@@ -23,6 +23,16 @@ def saved(name):
     return r
 
 
+@functools.lru_cache
+def bare_set():
+    """The set of the video before its sleeve."""
+    p = fp.load_plan(os.path.join(fp.MY_RUNS, "152tc-set.json"))
+    p["steps"] = [s for s in p["steps"] if s["kind"] != "sleeve"]
+    r = fp.PlanRun(p).finish()
+    assert r.ok, r.error
+    return r
+
+
 def set_of(steps):
     return fp.PlanRun(fp.normalise({"set": True, "steps": steps})).finish()
 
@@ -65,7 +75,7 @@ def test_cases_are_checked():
 
 
 def test_the_set_is_the_three_blocks_in_the_strip():
-    r = saved("152tc-set")
+    r = bare_set()
     pk, b = r.packet, [s["bbox"] for s in r.states]
     flat = saved("152tc-flat-sheet").bbox
     high = [saved(f"152tc-{n}").bbox[2] for n in ("flat-sheet", "pillowcases", "fitted-sheet")]
@@ -84,7 +94,7 @@ def test_the_set_is_the_three_blocks_in_the_strip():
 
 
 def test_a_fold_does_not_stretch_the_strip():
-    r = saved("152tc-set")
+    r = bare_set()
     f = r.states[-1]["faces"][r.states[-1]["part"] == 0]
     e = np.unique(np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]]]), 1), axis=0)
 
@@ -129,7 +139,7 @@ def test_older_files_still_mean_a_sheet():
 
 def test_soft_cloth():
     for name, most in (("152tc-pillowcases", 6.0), ("152tc-set", 4.0)):
-        st = saved(name).states[-1]
+        st = (bare_set() if name == "152tc-set" else saved(name)).states[-1]
         s = ff.MeshCloth(st, float(st["th"][0]))
         while not s.settled:
             s.step(10)
@@ -142,6 +152,137 @@ def test_soft_cloth():
         assert 0.55 * exact[2] < e[4] < exact[2] + 2.5         # creases stand up on a thin block
         assert abs(e[1] - e[0] - exact[0]) < 8 and abs(e[3] - e[2] - exact[1]) < 8
         assert c[0] < 3.0 and c[1] < most
+
+
+def sleeved(**k):
+    p = copy.deepcopy(bare_set().plan)
+    p["steps"].append(dict(fp.new_step("sleeve"), **k))
+    return fp.PlanRun(p).finish()
+
+
+def test_the_sleeve_presses_the_pack():
+    a, b = bare_set().bbox, saved("152tc-set")
+    q = b.states[-1]["sleeve"]
+    print("    %.1f -> %.1f mm, layers alone %.1f mm, %.1f kPa" % (a[2], b.bbox[2], q["solid"], q["kpa"]))
+    assert abs(b.bbox[2] - 80.6) < 0.01 and abs(b.bbox[0] - a[0] - 0.6) < 0.01 and abs(b.bbox[1] - a[1]) < 0.01
+    z0, z1 = bare_set().packet.x[:, 2], b.packet.x[:, 2]
+    k = np.argsort(z0, kind="stable")
+    assert (np.diff(z1[k]) >= 0).all() and z1.max() < 80.3      # nothing changes places, all of it is inside
+    assert 65 < q["solid"] < 85                                 # 96 + 24 + 82 layers of 0.35 mm, two 2 mm boards
+    s = b.summary()
+    assert s["complete"] and s["sleeve"]["height"] == 80.0 and s["folds"] == 1
+
+
+def test_a_loose_sleeve_presses_nothing():
+    a, r = bare_set().bbox, sleeved(height=200.0)
+    assert r.ok and abs(r.bbox[2] - a[2] - 0.6) < 0.01 and r.states[-1]["sleeve"]["spare"] > 50
+    assert "loose" in fp.sleeve_text(r.states[-1]["sleeve"])
+
+
+def test_pressure_is_the_inverse_of_the_cloth_model():
+    import cloth_sim as cs
+    for kpa in (2.0, 5.0, 20.0):
+        thin = 0.7 + 0.3 * ((cs.REF_KPA + 0.02) / (kpa + 0.02)) ** (1.0 / 3.0)     # cloth_sim.thin
+        assert abs(sf.press_needed(4.0 + 70.0 * thin, 70.0, 4.0, 0.3) - kpa) < 1e-6
+    assert sf.press_needed(75.0, 70.0, 4.0, 0.3) == 0.0
+    assert sf.press_needed(52.0, 70.0, 4.0, 0.3) is None and sf.press_needed(60.0, 70.0, 4.0, 0.0) is None
+    need = [sleeved(height=h).states[-1]["sleeve"]["kpa"] for h in (90.0, 72.0, 66.0)]
+    print("    kPa at 90, 72, 66 mm:", [round(v, 1) for v in need])
+    assert need[0] <= need[1] < need[2]
+
+
+def test_sleeve_messages():
+    for change, word in (({"height": 40.0}, "too low"), ({"height": 0.0}, "at least"), ({"band": -5.0}, "at least"),
+                         ({"paper": 9.0}, "between 0 and 5")):
+        r = sleeved(**change)
+        assert r.error and word in r.error[1] and r.error[0] == 4, (change, r.error)
+        assert abs(r.bbox[2] - bare_set().bbox[2]) < 0.01       # the pack before it stays on screen
+    r = set_of([place("pillowcases"), fp.new_step("sleeve"), fp.new_step("half")])
+    assert "goes on last" in r.error[1] and r.error[0] == 2
+    assert "Place a run before" in set_of([fp.new_step("sleeve")]).error[1]
+    r = fp.PlanRun(fp.normalise({"steps": [fp.new_step("sleeve")]})).finish()
+    assert "only go on a set" in r.error[1]
+
+
+def test_soft_cloth_stays_in_the_sleeve():
+    st = saved("152tc-set").states[-1]
+    s = ff.MeshCloth(st, float(st["th"][0]), soft=0.3)
+    while not s.settled:
+        s.step(10)
+        s.check()
+    x, e = s.x.numpy(), s.extents()
+    c = crossing(x, st["faces"])
+    print("    %.1f x %.1f x %.1f, %.0f %% of the layer height left, %.1f s, crossing %.2f %%"
+          % (e[1] - e[0], e[3] - e[2], e[4], 100 * s.air, s.time, c))
+    assert np.isfinite(x).all() and x[:, 2].min() > -0.01
+    assert 76.0 < e[4] < 81.5 and c < 4.0 and s.speed < 1.0
+    assert abs(e[1] - e[0] - st["bbox"][0]) < 8 and abs(e[3] - e[2] - st["bbox"][1]) < 8
+
+
+def test_the_end_is_opened_and_closed_around_the_pile():
+    """300TC: one end of the strip is opened, the pile goes on it, that end goes over it, then the folded end."""
+    r = saved("300tc-set")
+    pk, st, flat = r.packet, r.states, saved("300tc-flat-sheet")
+    pile = pk.x[pk.item > 0]
+    print("    set", [round(v, 1) for v in r.bbox], "pile %.1f long" % np.ptp(pile[:, 1]))
+    assert np.allclose(st[1]["bbox"], flat.states[-2]["bbox"], atol=2.6)        # the sheet before that fold; raw edges end half a 5 mm cell earlier
+    k = pk.item > 0                                                # the items keep their shape: moved, not pressed
+    assert np.allclose(st[-1]["pos"][k], st[3]["pos"][k])
+    thin, thick = (float(np.ptp(q[:, 2])) for q in (st[1]["pos"][st[1]["pos"][:, 1] < 300], st[1]["pos"]))
+    assert 0 < r.bbox[1] - np.ptp(pile[:, 1]) - thin - thick < 15  # no loop of air at the ends
+    assert crossing(st[-1]["pos"], st[-1]["faces"]) < 3.0
+    f = st[-1]["faces"][st[-1]["part"] == 0]
+    e = np.unique(np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]]]), 1), axis=0)
+    a, b = (np.linalg.norm(s["pos"][e[:, 0]] - s["pos"][e[:, 1]], axis=1).sum() for s in (st[3], st[-1]))
+    assert abs(b / a - 1) < 0.01                                   # the strip is not stretched
+
+
+def test_natural_drape_lets_the_air_out():
+    st = saved("300tc-set").states[-1]
+    high = []
+    for drape in (False, True):
+        s = ff.MeshCloth(st, float(st["th"][0]), soft=0.3, drape=drape)
+        while not s.settled:
+            s.step(10)
+            s.check()
+        e, x = s.extents(), s.x.numpy()
+        c = crossing(x, st["faces"])
+        print("    drape %s: %.1f x %.1f x %.1f, crossing %.2f %%" % (drape, e[1] - e[0], e[3] - e[2], e[4], c))
+        assert np.isfinite(x).all() and x[:, 2].min() > -0.01 and c < 4.5
+        assert abs(e[1] - e[0] - st["bbox"][0]) < 8 and abs(e[3] - e[2] - st["bbox"][1]) < 8
+        high.append(e[4])
+    assert 60 < high[1] < high[0] - 5                              # lower, but not below the layers themselves
+    assert fp.load_plan(os.path.join(fp.MY_RUNS, "152tc-set.json"))["cloth"]["drape"] is False
+
+
+def test_press_takes_the_air_out():
+    r = set_of([place("flat-sheet"), place("pillowcases"), place("fitted-sheet"), fp.new_step("press")])
+    a, b = r.states[-2:]
+    print("    pressed %.1f -> %.1f" % (a["bbox"][2], b["bbox"][2]))
+    assert r.ok and 60 < b["bbox"][2] < 0.75 * a["bbox"][2]
+    assert crossing(b["pos"], b["faces"]) < 4.0
+
+
+def test_open_messages():
+    first, end = place("flat-sheet"), fp.new_step("open")
+    for steps, word in (([end], "Place a run before"), ([first, place("pillowcases"), end], "right after"),
+                        ([dict(first, turned=True), end], "turned")):
+        r = set_of(steps)
+        assert r.error and word in r.error[1], (steps, r.error)
+    r = set_of([first, dict(place("pillowcases", at="distance"), dist=120.0)])
+    y = r.packet.x[r.packet.item == 1, 1]
+    assert r.ok and abs(y.min() - r.packet.ext(1)[0] - 120.0) < 0.1
+
+
+def test_press_and_close_messages():
+    press, close = fp.new_step("press"), fp.new_step("close")
+    for steps, word in (([place("flat-sheet"), close], "before closing"), ([press], "Place a run before"),
+                        ([place("flat-sheet"), dict(press, loose=0.5)], "between 1"),
+                        ([place("flat-sheet"), place("pillowcases", at="front"), close], "does not stick out")):
+        r = set_of(steps)
+        assert r.error and word in r.error[1], (steps, r.error)
+    r = fp.PlanRun(fp.normalise({"steps": [press]})).finish()
+    assert "only be used in a set" in r.error[1]
 
 
 if __name__ == "__main__":

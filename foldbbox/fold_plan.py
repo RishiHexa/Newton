@@ -20,6 +20,11 @@ Steps
   {"kind": "line", "a": [x, y], "b": [x, y], "flip": "L"|"R"}    fold along any line (mm, table coordinates);
                                                                  flip = the side of a -> b that moves
 half, edge, flap and roll take "times" (default 1).
+Only in a set:
+  {"kind": "open"}                                               open the last fold of the first run again, before
+                                                                 anything is placed on it
+  {"kind": "press", "loose": 1.0}                                press the pile by hand; 1 = no air between the layers
+  {"kind": "close", "side": "front"}                             fold that end of the first run tight around the pile
 
 A sheet with "drop" (wall height, mm) more than 0 is a FITTED sheet, w x l on the mattress. It starts halved across
 its length, one end tucked into the other, crease on the right, and is folded by fitted_fold.py on its own mesh.
@@ -51,8 +56,8 @@ from fold_warp import _FIELDS_F, _FIELDS_I, WarpFold  # noqa: E402
 
 SIDES = {"left": (0, False), "right": (0, True), "front": (1, False), "back": (1, True)}   # axis, far side?
 OPPOSITE = {"left": "right", "right": "left", "front": "back", "back": "front"}
-KINDS = ("board", "half", "edge", "flap", "roll", "wrap", "line", "place")
-AT = ("front", "middle", "back")        # where a run is placed in a set
+KINDS = ("board", "half", "edge", "flap", "roll", "wrap", "line", "place", "sleeve", "press", "close", "open")
+AT = ("front", "middle", "back", "distance")        # where a run is placed in a set
 MY_RUNS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plans", "my-runs")
 MAX_CELLS = 1_600_000
 MAX_FOLDS = 60
@@ -79,7 +84,7 @@ def default_plan() -> dict:
                   "turned": False, "foldable": True},
         "cloth": {"model": "cad", "loft": 1.0, "bend": 1.0, "press_kpa": 3.0, "loft_free": 2.0, "res": 0.0,
                   "press_flat": True, "elasticity": 0.0, "live_kpa": 1.0, "soft": 0.3,
-                  "wrinkle": 1.6},
+                  "wrinkle": 1.6, "drape": False},       # drape: live cloth only, see fitted_fold.MeshCloth
         "steps": [{"kind": "half", "side": "right"}, {"kind": "board"},
                   {"kind": "wrap", "axis": "x", "method": "fold"}, {"kind": "wrap", "axis": "y", "method": "roll"},
                   {"kind": "half", "side": "back"}],
@@ -144,7 +149,7 @@ def run_of(plan: dict) -> int | None:
     """Which ready-made run this plan is, whatever its name. None = changed by the user."""
     def key(p):
         q = normalise(p)
-        for k, *_ in LIVE_ONLY:
+        for k in [k for k, *_ in LIVE_ONLY] + ["drape"]:
             del q["cloth"][k]
         return json.dumps({k: v for k, v in q.items() if k != "name"}, sort_keys=True)
     try:
@@ -180,7 +185,11 @@ def new_step(kind: str) -> dict:
         "flap": {"kind": "flap", "side": "right", "depth": 300.0, "pct": False, "times": 1},
         "roll": {"kind": "roll", "side": "back", "times": 1},
         "wrap": {"kind": "wrap", "axis": "x", "method": "fold"},
-        "place": {"kind": "place", "run": "", "at": "front", "turned": False},      # run: file name in My runs
+        "place": {"kind": "place", "run": "", "at": "front", "turned": False, "dist": 0.0},      # run: file name in My runs
+        "sleeve": {"kind": "sleeve", "height": 80.0, "band": 140.0, "paper": 0.3},  # inside height, mm
+        "press": {"kind": "press", "loose": 1.0},               # height / layers without air
+        "close": {"kind": "close", "side": "front"},
+        "open": {"kind": "open"},
         "line": {"kind": "line", "a": None, "b": None, "flip": "L"},   # None: a corner of the packet, set on run
     }[kind])
 
@@ -300,7 +309,7 @@ def normalise(d: dict) -> dict:
                 raise PlanError(f"Step {i}: the side to flip must be L or R.")
         if "times" in t:
             t["times"] = int(np.clip(int(_num(t, "times", f"Step {i}: repeat", 0)), 1, 20))
-        for k in ("gap", "depth"):
+        for k in ("gap", "depth", "height", "band", "paper", "loose", "dist"):
             if k in t:
                 t[k] = _num(t, k, f"Step {i}: {k}", -math.inf)
         out["steps"].append(t)
@@ -755,6 +764,10 @@ def step_folds(pk: Packet, s: dict):
         raise PlanError("There is no board for this kind of sheet. Remove this step, or use half, flap or line.")
     if kind == "place":
         raise PlanError("Runs can only be placed in a set.")
+    if kind == "sleeve":
+        raise PlanError("A sleeve can only go on a set.")
+    if kind in ("press", "close", "open"):
+        raise PlanError("This step can only be used in a set.")
     if kind in ("edge", "roll", "wrap") and not pk.has_board:
         raise PlanError("This fold uses the board's edges. Move it after 'Place the board'.")
     if kind == "line":
@@ -930,7 +943,7 @@ def run_name(file: str) -> str:
         return file
 
 
-def _body(file: str):
+def _body(file: str, undo: int = 0):
     """Generator: folds a saved run and returns its finished packet, see set_fold.body."""
     if not file:
         raise PlanError("Choose the run to place.")
@@ -939,7 +952,7 @@ def _body(file: str):
     plan = load_plan(os.path.join(MY_RUNS, file))
     if plan["set"]:
         raise PlanError(f"{plan['name']} is a set itself. Place its runs instead.")
-    key = json.dumps({k: v for k, v in plan.items() if k != "name"})
+    key = json.dumps([undo, {k: v for k, v in plan.items() if k != "name"}])
     if key not in _bodies:
         run = PlanRun(plan)
         while run.advance():
@@ -948,7 +961,9 @@ def _body(file: str):
             raise PlanError(f"{plan['name']} cannot be folded. {run.error[1]}")
         while len(_bodies) >= 8:
             del _bodies[next(iter(_bodies))]
-        _bodies[key] = body(run)
+        if undo and (len(run.states) <= undo or run.states[-undo]["rec"] is None):
+            raise PlanError(f"{plan['name']} does not end with a fold that can be opened.")
+        _bodies[key] = body(run, undo)
     return _bodies[key]
 
 
@@ -1056,14 +1071,40 @@ class PlanRun:
             raise PlanError("Add the first run of the set.")
         for i, s in enumerate(self.plan["steps"]):
             self._step = i
+            if pk.sleeve:
+                raise PlanError("The sleeve goes on last. Move this step before it.")
             if s["kind"] == "place":
                 b = yield from _body(s["run"])
-                pk.place(b, run_name(s["run"]), s["at"], s["turned"])
+                pk.place(b, run_name(s["run"]), s["at"], s["turned"], s["dist"])
                 self._push(None)
                 yield
                 continue
             if not pk.names:
                 raise PlanError("Place a run before the first fold.")
+            if s["kind"] == "sleeve":
+                pk.wear(s["height"], s["band"], s["paper"], self.plan["cloth"]["soft"])
+                self._push(None)
+                yield
+                continue
+            if s["kind"] == "open":
+                if i != 1:
+                    raise PlanError("Open the end right after the first run is placed, before anything lies on it.")
+                first = self.plan["steps"][0]
+                if first["turned"]:
+                    raise PlanError("The end of a turned run cannot be opened.")
+                pk.reopen((yield from _body(first["run"], 1)))
+                self._push(None)
+                yield
+                continue
+            if s["kind"] == "press":
+                pk.push_down(s["loose"])
+                self._push(None)
+                yield
+                continue
+            if s["kind"] == "close":
+                self._push(pk.close(*SIDES[s["side"]]))
+                yield
+                continue
             for rec in step_folds(pk, s):
                 self._push(rec)
                 yield
@@ -1079,6 +1120,8 @@ class PlanRun:
                 "error": None if self.error is None else {"step": self.error[0] + 1, "message": self.error[1]},
                 "folds": sum(s["rec"] is not None for s in self.states), "stages": rows,
                 "eased_mm": list(self.packet.eased) if self.packet else [],
+                "sleeve": {k: round(v, 1) for k, v in end["sleeve"].items() if k in ("height", "before", "solid", "spare", "kpa")}
+                if end.get("sleeve") else None,
                 "overlaps": end.get("collision"), "precision_mm": self.params.res if self.params else None,
                 "model": self.plan["cloth"]["model"]}
 
@@ -1202,6 +1245,16 @@ class CleanFold:
         yield last[2][0], max(last[2][1]), tuple(size), r
 
 
+def sleeve_text(q: dict, fmt=mm_text) -> str:
+    """What the sleeve does to the pack. q: SetPacket.sleeve."""
+    if q["spare"] > 0:
+        return f"The sleeve is loose: {fmt(round(q['spare']))} higher than the pack."
+    t = f"The sleeve presses the pack from {fmt(round(q['before']))} to {fmt(q['height'])}. "
+    if q["kpa"] <= 1.0:
+        return t + "That takes only air out, a light hand is enough."
+    return t + f"The layers themselves are squeezed, at roughly {q['kpa']:.0f} kPa."
+
+
 def describe(s: dict, fmt=mm_text) -> str:
     """One readable line per step: used by the app, the CLI and the exports."""
     k = s["kind"]
@@ -1211,6 +1264,14 @@ def describe(s: dict, fmt=mm_text) -> str:
         return "Place the board"
     if k == "place":
         return f"Place {run_name(s['run'])}"
+    if k == "sleeve":
+        return f"Put on the sleeve, {fmt(s['height'])} high inside"
+    if k == "open":
+        return "Open the last fold of the first run"
+    if k == "press":
+        return "Press the pile"
+    if k == "close":
+        return f"Close the {s['side']} end tight over the pile"
     if k == "half":
         return f"Fold in half, {s['side']} over {OPPOSITE[s['side']]}{rep}"
     if k == "edge":
@@ -1343,6 +1404,8 @@ def main(argv=None) -> int:
         else:
             b = s["bbox_mm"]
             print(f"\nFinished size: {b['x']:.1f} x {b['y']:.1f} x {b['h']:.1f} mm")
+            if s["sleeve"]:
+                print(sleeve_text(s["sleeve"]))
     return 0 if s["complete"] else 1
 
 

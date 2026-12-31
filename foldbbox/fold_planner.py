@@ -61,14 +61,19 @@ ADD = [("half", "Fold in half", "The whole packet, one side over the other"),
        ("wrap", "Wrap to board size", "Repeat until nothing sticks out"),
        ("line", "Fold along a line", "Any angle, drawn on the top view"),
        ("board", "Place the board", "Only once per plan"),
-       ("place", "Place a run", "The finished packet of one of My runs, on top of the pile")]
+       ("place", "Place a run", "The finished packet of one of My runs, on top of the pile"),
+       ("open", "Open the end again", "Undoes the last fold of the first run. Goes right after it"),
+       ("press", "Press the pile", "By hand, before it is closed: takes the air out"),
+       ("close", "Close an end tight", "The first run goes up the side of the pile and over it"),
+       ("sleeve", "Put on the sleeve", "A paper band that holds the pack down. Goes on last")]
+SLEEVE_RGB = (0.93, 0.93, 0.90)
 KINDS = [("flat", "Flat"), ("fitted", "Fitted"), ("cases", "Pillowcases"), ("set", "Set")]
 
 
 def works(kind: str, step: str) -> bool:
     """Can this step be used for this kind of sheet?"""
     return step in {"flat": ("board", "half", "edge", "flap", "roll", "wrap", "line"),
-                    "set": ("place", "half", "flap", "line")}.get(kind, ("half", "flap", "line"))
+                    "set": ("place", "open", "press", "close", "half", "flap", "line", "sleeve")}.get(kind, ("half", "flap", "line"))
 SIDE_OPTS = [("left", "Left"), ("right", "Right"), ("front", "Front"), ("back", "Back")]
 
 
@@ -137,6 +142,21 @@ def solid(P, t: float):
     return V, F, vertex_normals(V, F)
 
 
+def sleeve_mesh(ext, band):
+    """The paper around the pack's outline (m), from band[0] to band[1] mm along it. A hair outside the cloth."""
+    x0, x1, _, _, h = ext
+    e, (a, b) = 0.0006, (v * MM for v in band)
+    ring = [((x0 - e, 0.0), (x1 + e, 0.0)), ((x1 + e, 0.0), (x1 + e, h + e)), ((x1 + e, h + e), (x0 - e, h + e)),
+            ((x0 - e, h + e), (x0 - e, 0.0))]
+    V, N, F = [], [], []
+    for k, ((xa, za), (xb, zb)) in enumerate(ring):
+        V += [(xa, a, za), (xb, a, zb), (xb, b, zb), (xa, b, za)]
+        N += [((0, 0, -1), (1, 0, 0), (0, 0, 1), (-1, 0, 0))[k]] * 4
+        F += [4 * k + q for q in (0, 2, 1, 0, 3, 2)]
+    return (wp.array(np.array(V, np.float32), dtype=wp.vec3), wp.array(np.array(F, np.int32), dtype=wp.int32),
+            wp.array(np.array(N, np.float32), dtype=wp.vec3))
+
+
 class Geo:
     """One static state on the GPU (metres), made when it is first shown."""
 
@@ -179,6 +199,7 @@ class Geo:
         self.radius = 0.5 * float(np.linalg.norm([x1 - x0, y1 - y0, h]))
 
     rgb = CLOTH_RGB
+    worn = None                 # the sleeve's place along the pack (mm), if it has one
 
     def draw(self, v, opacity: float):
         c, r = self.center, 40 * self.radius
@@ -194,6 +215,12 @@ class Geo:
             v.log_mesh("board", self.board, self.board_i, normals=self.board_n, backface_culling=False,
                        color=BOARD_RGB, roughness=0.8, metallic=0.0)
         v.log_lines("bbox", *self.box, BOX_RGB)
+        if self.worn is None:
+            v.log_mesh("sleeve", wp.zeros(3, dtype=wp.vec3), wp.array([0, 1, 2], dtype=wp.int32), hidden=True)
+        else:
+            V, F, N = sleeve_mesh(self.ext, self.worn)
+            v.log_mesh("sleeve", V, F, normals=N, backface_culling=False, color=SLEEVE_RGB, roughness=0.9, metallic=0.0,
+                       opacity=1.0 if opacity >= 1.0 else 0.25)
 
     def draw_cloth(self, v, opacity: float):
         v.log_mesh("cloth", self.cloth, self.idx, normals=self.cloth_n, backface_culling=False, color=self.rgb,
@@ -291,14 +318,15 @@ class FittedGeo(Geo):
     def __init__(self, st: dict):
         dev = wp.get_device()
         self._mesh(st, dev)
+        self.worn = st["sleeve"]["band"] if st.get("sleeve") else None
         self._shade(wp.array(st["pos"], dtype=wp.vec3, device=dev))
-        self.board = None
         self._box(st["bbox_extents_mm"])
 
     def _mesh(self, st, dev):
         def tris(f):
             return wp.array(f.ravel().astype(np.int32), dtype=wp.int32, device=dev)
-        self.idx = tris(st["faces"])
+        self.every = tris(st["faces"])
+        self.idx = tris(st["faces"][st["part"] >= 0])       # the stiffener is drawn by itself, see draw
         parts = [int(k) for k in np.unique(st["part"])]
         rgb = SET_RGB if "hard" in st else PART_RGB
         self.parts = []                                 # first and last point, triangles, colour
@@ -307,10 +335,14 @@ class FittedGeo(Geo):
             self.parts.append((int(f.min()), int(f.max()) + 1, tris(f - f.min()), BOARD_RGB if k < 0 else rgb[k % len(rgb)]))
         self.coloured = False
         self.cloth, self.cloth_n, self.sum = (wp.zeros(len(st["pos"]), dtype=wp.vec3, device=dev) for _ in range(3))
+        self.board = None                               # always solid, so it shows when the cloth is see-through
+        if parts[0] < 0:
+            a, b, self.board_i, _ = self.parts.pop(0)
+            self.board, self.board_n = self.cloth[a:b], self.cloth_n[a:b]
 
     def _shade(self, x):
         self.sum.zero_()
-        wp.launch(fitted_fold.k_face_normals, len(self.idx) // 3, [x, self.idx, self.sum], device=x.device)
+        wp.launch(fitted_fold.k_face_normals, len(self.every) // 3, [x, self.every, self.sum], device=x.device)
         wp.launch(fitted_fold.k_scale, len(x), [x, self.sum, MM, self.cloth, self.cloth_n], device=x.device)
 
     def draw_cloth(self, v, opacity: float):
@@ -334,7 +366,8 @@ class FittedLive(FittedGeo, LiveGeo):
     def __init__(self, st: dict, **fabric):
         self.sim = fitted_fold.MeshCloth(st, float(st["th"][0]), **fabric)
         self._mesh(st, self.sim.dev)
-        self.frames, self.board = 0, None
+        self.worn = st["sleeve"]["band"] if st.get("sleeve") else None
+        self.frames = 0
         self._update()
 
     def _update(self):
@@ -655,7 +688,7 @@ class App:
         st, c = self.shown_state(), self.plan["cloth"]
         look = {"soft": c["soft"], "press": c["live_kpa"], "crease": c["wrinkle"]}
         try:
-            geo = FittedLive(st, **look) if self.run.mesh else \
+            geo = FittedLive(st, drape=c["drape"], **look) if self.run.mesh else \
                 LiveGeo(st, self.run.shape, p.board_t, float(st["th"][0]), p.res, elasticity=c["elasticity"], **look)
         except (RuntimeError, MemoryError) as ex:       # the graphics card is out of memory
             print(ex, file=sys.stderr)
@@ -669,7 +702,7 @@ class App:
             return
         if not self.run.states:                     # nothing folded yet: an empty table, not the last picture
             self.redraw = False
-            for name in ["cloth", "board", "next_part"] + [f"part{k}" for k in range(1 + len(SET_RGB))]:
+            for name in ["cloth", "board", "sleeve", "next_part"] + [f"part{k}" for k in range(1 + len(SET_RGB))]:
                 old = self.v.objects.get(self.v._qualify(name))
                 if old is not None:
                     old.hidden = True
@@ -1312,7 +1345,7 @@ class App:
         ig.set_next_window_size((360 * s, 0))
         if ig.begin_popup("add"):
             for kind, name, hint in ADD:
-                off = kind == "board" and any(q["kind"] == "board" for q in steps)
+                off = kind in ("board", "sleeve", "open") and any(q["kind"] == kind for q in steps)
                 if off or not works(self.kind, kind):
                     continue
                 p = ig.get_cursor_screen_pos()
@@ -1330,7 +1363,8 @@ class App:
 
     def add(self, kind: str):
         steps = self.plan["steps"]
-        at = len(steps) if self.sel is None else self.sel + 1
+        last = next((k for k, q in enumerate(steps) if q["kind"] == "sleeve"), len(steps))     # stays the last step
+        at = last if self.sel is None or kind == "sleeve" else min(self.sel + 1, last)
         steps.insert(at, fp.new_step(kind))
         if kind == "place":                 # the first run that is not in the set yet
             used, free = {q["run"] for q in steps if q["kind"] == "place"}, self.placeable()
@@ -1415,7 +1449,8 @@ class App:
         old = json.dumps(st)
         k = st["kind"]
         full = ig.get_content_region_avail().x
-        lab = {"half": "Side that moves", "flap": "Side that moves", "edge": "Side that moves", "roll": "Roll towards"}
+        lab = {"half": "Side that moves", "flap": "Side that moves", "edge": "Side that moves", "roll": "Roll towards",
+               "close": "End that moves"}
         if k in lab:
             self.text(lab[k], MUTED, size=14)
             st["side"] = self.seg("side", SIDE_OPTS, st["side"])
@@ -1445,12 +1480,28 @@ class App:
                 ig.end_combo()
             if any(q["kind"] == "place" for q in self.plan["steps"][:i]):
                 self.text("Where on the first run", MUTED, size=14)
-                st["at"] = self.seg("at", [("front", "Front end"), ("middle", "Middle"), ("back", "Back end")], st["at"])
+                st["at"] = self.seg("at", [("front", "Front end"), ("middle", "Middle"), ("back", "Back end"),
+                                           ("distance", "Distance")], st["at"])
+                if st["at"] == "distance":
+                    st["dist"] = self.number(f"dist{i}", st["dist"], self.unit, unit_k, dec, half)
+                    ig.same_line()
+                    self.text("from the front end", INK, wrap=False)
             st["turned"] = ig.checkbox("Turn 90\u00b0", st["turned"])[1]
             if self.button("Open this run", enabled=os.path.exists(os.path.join(MY_RUNS, st["run"])) and bool(st["run"]),
                            tip="Look at it or change its folds. Undo comes back here."):
                 self.open(os.path.join(MY_RUNS, st["run"]))
                 return
+        if k == "press":
+            self.text("Looseness after pressing", MUTED, size=14)
+            st["loose"] = self.number(f"loose{i}", st["loose"], "", 1.0, 2, half)
+            self.text("1 = the layers lie on each other without air.", MUTED, size=14)
+        if k == "sleeve":
+            for key, label, d in (("height", "Inside height", dec), ("band", "Width of the band", dec),
+                                  ("paper", "Paper thickness", dec + 1)):
+                st[key] = self.number(f"{key}{i}", st[key], self.unit, unit_k, d, half)
+                ig.same_line()
+                self.text(label, INK, wrap=False)
+            self.text("Measure the height inside a sleeve that is standing open. It fits the width of the pack.", MUTED, size=14)
         if k == "wrap":
             st["axis"] = self.seg("axis", [("x", "Left and right"), ("y", "Front and back")], st["axis"])
             st["method"] = self.seg("method", [("fold", "Fold flaps over"), ("roll", "Roll the board")], st["method"])
@@ -1484,7 +1535,7 @@ class App:
         if self.button("Down", enabled=i < n - 1, w=w):
             self.move(i, i + 1)
         ig.same_line()
-        if self.button("Copy", enabled=k != "board", w=w, tip="Add the same fold again after this one"):
+        if self.button("Copy", enabled=k not in ("board", "sleeve", "open"), w=w, tip="Add the same fold again after this one"):
             self.plan["steps"].insert(i + 1, copy.deepcopy(st))
             self.sel = i + 1
             self.changed()
@@ -1540,6 +1591,9 @@ class App:
         ig.dummy((0, 4 * s))
         self.text("Live cloth", INK, wrap=False)
         self.text("For Turn into cloth. These do not change the finished size.", MUTED, size=14)
+        if self.mesh:
+            c["drape"] = ig.checkbox("Natural drape", c["drape"])[1]
+            self.text("The layers sink to the cloth's own thickness, and cloth without a stiffener goes soft.", MUTED, size=14)
         for key, name, hi, show, hint in (
                 ("elasticity", "Elasticity", 30.0, f"{c['elasticity']:.0f} %",
                  "How far the cloth gives when pulled tight while folding. It then shrinks back. "
@@ -1563,6 +1617,9 @@ class App:
                     self.live.sim.set_press(v)
             if ig.is_item_deactivated_after_edit() and key != "live_kpa" and self.live:
                 self.start_cloth()
+            if ig.is_item_deactivated_after_edit() and key == "soft" and self.run and self.run.kind == "set" \
+                    and any(q["kind"] == "sleeve" for q in self.plan["steps"]):
+                self.changed()                          # decides whether the sleeve can close
             self.text(hint, MUTED, size=14)
 
     # ---------------------------------------------------------------- right: result, top view, methods
@@ -1608,7 +1665,13 @@ class App:
             if self.live and self.live.sim.settled and self.view_i == len(self.run.states) - 1:
                 self.text(f"As soft cloth: {self.size(self.shown[2])}. The creases are random, so use the size above."
                           + ("" if r.mesh else " That one is for cloth under a light hand (1 kPa)."), INK, size=14)
-            if r.mesh:
+            worn = r.states[-1].get("sleeve")
+            if worn:
+                self.text(fp.sleeve_text(worn, self.fmt), INK, size=14)
+                if not worn["spare"]:
+                    self.text("The height is the one you typed for the sleeve. The pressure is an estimate from the cloth "
+                              "thickness and Fabric softness.", MUTED, size=14)
+            if r.mesh and not (worn and not worn["spare"]):
                 self.text("The height follows Layer looseness" + (" of each run" if r.kind == "set" else "") +
                           ", which you choose. It is not a prediction.", MUTED, size=14)
             now = self.which_run()

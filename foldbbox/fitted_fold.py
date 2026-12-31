@@ -245,7 +245,7 @@ class FittedPacket:
         lo, hi, e = self.x.min(0), self.x.max(0), 0.5 * self.layer
         box = [float(v) for v in (lo[0] - e, hi[0] + e, lo[1] - e, hi[1] + e, hi[2] + e)]
         return {"pos": self.x.astype(np.float32), "faces": self.sheet.faces, "part": self.part, "board_pos": None,
-                "th": np.array([self.layer]), "bbox_extents_mm": box, "_flat": (box[:4], None)}
+                "th": np.array([self.layer]), "solid": np.full(len(self.x), self.p.cloth_t), "bbox_extents_mm": box, "_flat": (box[:4], None)}
 
 
 # ------------------------------------------------------------------ soft cloth
@@ -329,6 +329,12 @@ def k_carry(x: wp.array(dtype=wp.vec3), x0: wp.array(dtype=wp.vec3), lo: wp.vec3
     x[t] = x0[t] + d
 
 
+@wp.kernel
+def k_ceiling(x: wp.array(dtype=wp.vec3), top: float):
+    t = wp.tid()
+    x[t] = wp.vec3(x[t][0], x[t][1], wp.min(x[t][2], top))
+
+
 class MeshCloth(ClothSim):
     """The live cloth of cloth_sim.py on the fitted sheet's mesh. Gathers keep their shape, the pile sinks.
 
@@ -339,9 +345,16 @@ class MeshCloth(ClothSim):
     FIELD = (30.0, 30.0, 12.0)     # mm: cells of the movement field. Smaller ones bend the triangles into each other
 
     def __init__(self, state: dict, cloth_t: float, device=None, seed: int = 3, crease: float = cloth_sim.CREASE,
-                 loose: float = cloth_sim.LOOSE, soft: float = 0.0, press: float = cloth_sim.REF_KPA):
-        X, faces = np.asarray(state["pos"], np.float64), state["faces"]
+                 loose: float = cloth_sim.LOOSE, soft: float = 0.0, press: float = cloth_sim.REF_KPA,
+                 drape: bool = False):
+        # in a sleeve: starts as the pack was before, then the sleeve comes down on it (check)
+        self.sleeve, self.top = state.get("sleeve"), None
+        X, faces = np.asarray(self.sleeve["loose"] if self.sleeve else state["pos"], np.float64), state["faces"]
         n = len(X)
+        # drape: the layers sink to the cloth's own thickness, without the air that Layer looseness stands for
+        drape = drape and "solid" in state and not self.sleeve
+        if drape:
+            cloth_t = float(np.min(state["solid"]))
         self.e, self.pull, self.passes = 0.0, cloth_sim.ELASTIC, cloth_sim.PASSES
         self.soft, self.press, self.peak = float(soft), cloth_sim.REF_KPA, cloth_sim.REF_KPA
         self.want = float(np.clip(press, *cloth_sim.PRESS))
@@ -358,7 +371,7 @@ class MeshCloth(ClothSim):
         k, z = key[order], X[order, 2]
         first = np.r_[True, k[1:] != k[:-1]]
         start = np.r_[np.flatnonzero(first), n]
-        half = 0.5 * np.asarray(state.get("thick", np.full(n, cloth_t)))[order]
+        half = 0.5 * np.asarray(state["solid"] if drape else state.get("thick", np.full(n, cloth_t)))[order]
         hard = np.asarray(state.get("hard", np.zeros(n, bool)))[order]           # stiffeners are not squeezed
         full = half + np.where(first, 0.0, np.r_[0.0, half[:-1]])
         gap = np.minimum(full, np.maximum(np.where(first, z, z - np.r_[0.0, z[:-1]]), 0.0))
@@ -374,10 +387,13 @@ class MeshCloth(ClothSim):
         rest = X.copy()
         rest[:, 2] += crease * w * cloth_sim._waves(X[:, 0], X[:, 1], np.random.default_rng(seed), 14, 45, 130)
         mean = np.stack([np.bincount(e[:, 0], rest[e[:, 1], a], n) / count for a in range(3)], 1)
+        curl = mean - rest
+        if drape and "item" in state and hard.any():
+            curl *= self._plain(X, np.asarray(state["hard"]), np.asarray(state["item"]), curl)[:, None]
         x = rest.copy()
         x[:, 2] += loose * X[:, 2]
         self.near_at, self.near = arr(np.r_[0, np.cumsum(count)], int), arr(e[:, 1], int)
-        self.x, self.curl = arr(x, wp.vec3), arr(mean - rest, wp.vec3)
+        self.x, self.curl = arr(x, wp.vec3), arr(curl, wp.vec3)
         self.v, self.x0, self.tmp = (wp.zeros_like(self.x) for _ in range(3))
         self.order, self.start, self.gap = arr(order, int), arr(start, int), arr(gap, float)
         soft_part = np.where(hard, 0.0, half)
@@ -391,6 +407,20 @@ class MeshCloth(ClothSim):
         self.field = wp.zeros(tuple(int(q) + 2 for q in size), dtype=wp.vec4, device=self.dev)
         self.until, self.time, self.settled, self.speed = 0.5, 0.0, False, float("nan")
 
+    @staticmethod
+    def _plain(X, hard, item, curl):
+        """Share of its shape that every point keeps. Next to the stiffener: all of it. Where only cloth goes around the
+        pile, the corners along the strip (bent in y and z) are let go; the folds along its sides (in x) are kept."""
+        def cells(q):
+            c = np.floor(q / 20.0).astype(np.int64) + 1000
+            return c[:, 0] * 10**8 + c[:, 1] * 10**4 + c[:, 2]
+        at = np.unique(np.concatenate([cells(X[hard] + np.array(s) * 20.0) for s in np.ndindex(3, 3, 3)
+                                       for s in [np.subtract(s, 1)]]))
+        loose = (item == 0) & ~hard & ~np.isin(cells(X), at)
+        w = np.ones(len(X))
+        w[loose] = 1.0 - np.abs(curl[loose, 1]) / np.maximum(np.linalg.norm(curl[loose], axis=1), 1e-9)
+        return w
+
     def _elastic(self, base, n, shape, k, passes):
         a, b = self.x, self.tmp
         for _ in range(passes):
@@ -398,6 +428,39 @@ class MeshCloth(ClothSim):
             a, b = b, a
         if passes % 2:
             wp.copy(b, a)
+
+    def _ceiling(self):
+        if self.top is not None:
+            wp.launch(k_ceiling, self.nc, [self.x, self.top], device=self.dev)
+
+    def check(self) -> bool:
+        """In a sleeve: once the pack has sunk, the sleeve closes to its height and presses the air out of the layers."""
+        done = super().check()
+        if not self.sleeve or self.want != self.press:
+            return done
+        room = self.sleeve["height"] - 0.5 * self.cloth_t
+        z = self.x.numpy()[:, 2]
+        if self.top is None:
+            if not done and self.time < 1.5:
+                return False
+            self.top, self.settled, self.until = max(room, float(z.max())), False, self.time + 0.5
+        if self.top > room:
+            self.top = max(room, self.top - 4.0)
+            self.settled, self.until = False, self.time + 0.5
+        # layers still pushed against the sleeve: less air between them
+        over = float(z.max()) - room
+        if self.top <= room and over > 0.2 and self.top > room - 3.0:       # creases still stand up: iron them flat
+            self.top -= 0.3 * min(over, 1.0)
+            self.settled, self.until = False, self.time + 0.3
+        if self.top <= room and float(np.percentile(z, 99.0)) > room - 0.3 and self.air > 0.3:
+            self.air *= 0.97
+            self.settled, self.until = False, self.time + 0.3
+        return self.settled
+
+    def extents(self) -> list[float]:
+        x0, x1, y0, y1, h = super().extents()
+        p = self.sleeve["paper"] if self.sleeve else 0.0
+        return [x0 - p, x1 + p, y0, y1, h + 2.0 * p]
 
     def _together(self):
         """Replaces the movement of this substep by the mean movement around each place."""

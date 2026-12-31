@@ -55,6 +55,12 @@
       "kind": "half",
       "side": "back",
       "times": 1
+    },
+    {
+      "kind": "sleeve",
+      "height": 80.0,
+      "band": 140.0,
+      "paper": 0.3
     }
   ],
   "format": "fold-plan",

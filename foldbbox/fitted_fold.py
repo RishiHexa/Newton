@@ -41,8 +41,41 @@ class Fine:
         self.faces = np.concatenate([np.stack(k, 1) for k in ((a, p, r), (p, b, q), (r, q, c), (p, q, r))])
         self.x, self._parts = np.concatenate([x, x[e].mean(1)]), np.tile(sheet.parts(), 4)
 
+    puff = PUFF
+
     def parts(self) -> np.ndarray:
         return self._parts
+
+
+class Cases:
+    """n pillowcases w x l mm lying on each other. Each is a bag: two layers sewn together on three sides, open at the
+    back. Same use as Fine; the parts are the cases."""
+    puff = 0.0              # no gathers: the height is that of the layers
+
+    def __init__(self, w: float, l: float, n: int, layer: float, cell: float = 5.0):
+        nx, ny = max(8, round(w / cell)) + 1, max(8, round(l / cell)) + 1
+        X, Y = np.meshgrid(np.linspace(0, w, nx), np.linspace(0, l, ny), indexing="ij")
+        ids = np.arange(nx * ny).reshape(nx, ny)
+        sewn = (ids < ny) | (ids >= (nx - 1) * ny) | (ids % ny == 0)
+        # the seam lies between the two layers, so they come together over the last cells
+        gap = np.minimum(np.minimum(np.minimum(X, w - X), Y) / (2.0 * cell), 1.0)
+        new = np.full(ids.shape, -1)
+        new[~sewn] = np.arange((~sewn).sum()) + ids.size    # the upper layer has its own points inside the seam only
+        new[sewn] = ids[sewn]
+
+        def tris(g):
+            q = np.stack([k.ravel() for k in (g[:-1, :-1], g[1:, :-1], g[1:, 1:], g[:-1, 1:])], 1)
+            return np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
+        low, up = (np.stack([X, Y, layer * (1.0 + k * 0.5 * gap)], -1) for k in (-1, 1))
+        case, f = np.concatenate([low.reshape(-1, 3), up[~sewn]]), np.concatenate([tris(ids), tris(new)])
+        f = f[~sewn.ravel()[np.minimum(f, ids.size - 1)].all(1) | (f >= ids.size).any(1)]    # the very tip of a corner
+        used, f = np.unique(f, return_inverse=True)         # and its point
+        case, f = case[used], f.reshape(-1, 3)
+        self.x = np.concatenate([case + [0.0, 0.0, 2.0 * k * layer] for k in range(n)])
+        self.faces = np.concatenate([f + k * len(case) for k in range(n)])
+        self._parts = np.repeat(np.arange(n) % len(PARTS), len(f))
+
+    parts = Fine.parts
 
 
 def settle(w: float, l: float, drop: float):
@@ -128,10 +161,10 @@ def layer_map(x: np.ndarray, faces: np.ndarray) -> Map:
 
 
 # ------------------------------------------------------------------ folding
-def pat_down(x: np.ndarray, faces: np.ndarray, layer: float) -> np.ndarray:
+def pat_down(x: np.ndarray, faces: np.ndarray, layer: float, puff: float = PUFF) -> np.ndarray:
     """The pile as high as its layers make it. Heights only shrink, all in proportion, so the order is kept."""
     n = np.maximum(layer_map(x, faces).at(x[:, :2]), 1.0)
-    want = layer * n * (1.0 + PUFF * (FEW / np.maximum(n, FEW)) ** 0.8)
+    want = layer * n * (1.0 + puff * (FEW / np.maximum(n, FEW)) ** 0.8)
     x = x.copy()
     x[:, 2] *= np.minimum(1.0, want / np.maximum(top_map(x).at(x[:, :2]), 1e-6))
     return x
@@ -180,7 +213,7 @@ class FittedPacket:
         self.layer = p.cloth_t * p.loft
         self.eased: list[float] = []
         self.part = sheet.parts()
-        self.x = pat_down(x, sheet.faces, self.layer)       # smoothed by hand before the first fold
+        self.x = pat_down(x, sheet.faces, self.layer, sheet.puff)       # smoothed by hand before the first fold
 
     def ext(self, axis: int):
         return float(self.x[:, axis].min()), float(self.x[:, axis].max())
@@ -190,7 +223,7 @@ class FittedPacket:
         if not (d.min() < -1.0 and d.max() > 1.0):
             raise self.error("The line does not cross the packet. Draw it across the cloth.")
         x, shift = turn_over(self.x, a, n, self.layer, flush)
-        self.x = pat_down(x, self.sheet.faces, self.layer) if self.press else x
+        self.x = pat_down(x, self.sheet.faces, self.layer, self.sheet.puff) if self.press else x
         return shift
 
     def fold_axis(self, axis: int, pos: float, far: bool, flush: bool = False, ease: int = 0):
@@ -325,7 +358,10 @@ class MeshCloth(ClothSim):
         k, z = key[order], X[order, 2]
         first = np.r_[True, k[1:] != k[:-1]]
         start = np.r_[np.flatnonzero(first), n]
-        gap = np.minimum(np.where(first, 0.5, 1.0) * cloth_t, np.maximum(np.where(first, z, z - np.r_[0.0, z[:-1]]), 0.0))
+        half = 0.5 * np.asarray(state.get("thick", np.full(n, cloth_t)))[order]
+        hard = np.asarray(state.get("hard", np.zeros(n, bool)))[order]           # stiffeners are not squeezed
+        full = half + np.where(first, 0.0, np.r_[0.0, half[:-1]])
+        gap = np.minimum(full, np.maximum(np.where(first, z, z - np.r_[0.0, z[:-1]]), 0.0))
         above = np.repeat(start[1:], np.diff(start)) - 1 - np.arange(n)
         over = np.empty(n)
         over[order] = above
@@ -344,9 +380,10 @@ class MeshCloth(ClothSim):
         self.x, self.curl = arr(x, wp.vec3), arr(mean - rest, wp.vec3)
         self.v, self.x0, self.tmp = (wp.zeros_like(self.x) for _ in range(3))
         self.order, self.start, self.gap = arr(order, int), arr(start, int), arr(gap, float)
-        below = np.where(first, 0.0, 0.5)
-        self.first = arr(np.stack([gap, 1.0 - below, below], 1), wp.vec3)
-        self.over, self.hold = arr(above, float), arr(np.ones(n), float)
+        soft_part = np.where(hard, 0.0, half)
+        below = np.where(first, 0.0, np.r_[0.0, soft_part[:-1]])
+        self.first = arr(np.stack([gap, soft_part / full, below / full], 1), wp.vec3)
+        self.over, self.hold = arr(above, float), arr(np.where(hard, 0.0, 1.0), float)
         self._ends = wp.zeros(7, dtype=float, device=self.dev)
         reach = np.array([30.0, 30.0, 0.0])
         self.lo, self.cell = wp.vec3(*(x.min(0) * [1, 1, 0] - reach)), wp.vec3(*self.FIELD)

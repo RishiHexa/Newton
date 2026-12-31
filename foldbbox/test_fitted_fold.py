@@ -121,7 +121,7 @@ def test_drawn_and_angled_lines():
 
 
 def test_messages():
-    for steps, sheet, word in (([{"kind": "board"}], {}, "without a board"), ([fp.new_step("wrap")], {}, "without a board"),
+    for steps, sheet, word in (([{"kind": "board"}], {}, "no board"), ([fp.new_step("wrap")], {}, "no board"),
                                ([dict(fp.new_step("flap"), depth=5000.0)], {}, "deeper"),
                                ([{"kind": "line", "a": [5000, 0], "b": [5000, 9], "flip": "R"}], {}, "does not cross"),
                                ([], {"drop": 900.0}, "wall")):

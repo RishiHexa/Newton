@@ -1,0 +1,65 @@
+{
+  "name": "152TC pillowcases",
+  "set": false,
+  "sheet": {
+    "w": 480.0,
+    "l": 730.0,
+    "t": 0.35,
+    "drop": 0.0,
+    "cases": 2.0
+  },
+  "board": {
+    "w": 225.0,
+    "l": 420.0,
+    "t": 2.0,
+    "dx": 0.0,
+    "dy": 0.0,
+    "left": null,
+    "front": null,
+    "turned": false,
+    "foldable": true
+  },
+  "cloth": {
+    "model": "cad",
+    "loft": 1.5,
+    "bend": 1.0,
+    "press_kpa": 3.0,
+    "loft_free": 2.0,
+    "res": 0.0,
+    "press_flat": true,
+    "elasticity": 0.0,
+    "live_kpa": 1.0,
+    "soft": 0.3,
+    "wrinkle": 1.6
+  },
+  "steps": [
+    {
+      "kind": "flap",
+      "side": "right",
+      "depth": 125.0,
+      "pct": false,
+      "times": 1
+    },
+    {
+      "kind": "flap",
+      "side": "left",
+      "depth": 125.0,
+      "pct": false,
+      "times": 1
+    },
+    {
+      "kind": "flap",
+      "side": "front",
+      "depth": 33.3,
+      "pct": true,
+      "times": 1
+    },
+    {
+      "kind": "half",
+      "side": "back",
+      "times": 1
+    }
+  ],
+  "format": "fold-plan",
+  "version": 1
+}

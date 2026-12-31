@@ -67,7 +67,7 @@ magenta the fold line.
 
 ### Fitted sheets
 
-Under *Sheet*, choose *Fitted sheet* and give the mattress width, length and wall height. *152TC fitted sheet* under
+Under *Sheet*, choose *Fitted* and give the mattress width, length and wall height. *152TC fitted sheet* under
 *My runs* is the sequence of `reference_video/152TC.mp4` from 1:18, except that the strip is folded in even thirds (steps 4 and 5).
 In the video the front end stops short, which leaves a ledge in the packet.
 
@@ -81,6 +81,27 @@ In the video the front end stops short, which leaves a ledge in the packet.
   edges still cross another layer, at the gathered rim of the starting sheet; in the finished block it is about 2 %.
 - Width and length follow from the fold lines. The height does not predict anything: it is layers x thickness x
   *Layer looseness*, and more where few layers lie over each other. Looseness 1.8 is set to look like the video.
+
+### Pillowcases
+
+Under *Sheet*, choose *Pillowcases* and give the size and how many are folded together. Each one is a bag of two
+layers, sewn on three sides and open at the back. They fold like a fitted sheet, without a board. *152TC pillowcases*
+is the sequence of the video from 1:46: two cases, 125 mm in from the right and the left, a third from the front, then
+the back over it. The depths are read from the footage, good to about 15 mm.
+
+### Sets
+
+Under *Sheet*, choose *Set* to place saved runs on each other and fold them together. *152TC set* is the last part of
+the video, from 2:02: the pillowcases and then the fitted sheet on the front end of the flat sheet's strip, and the
+back end over them.
+
+- *Place a run* puts the finished packet of one of *My runs* on the pile. Choose where on the first run it goes.
+- The first run lies at the bottom. A fold goes around the pile, so the strip closes over the others like a book cover.
+  The fold line may only cross one of the runs.
+- A set keeps the names of the run files, not copies. Save a change to a run, open the set again, and it follows.
+- *Colour items* shows each run in its own colour, stiffeners blue. *Turn into cloth* takes 15 to 30 s for a full set.
+- The height is the sum of the runs as folded, so it is loose. The settled height is lower. The paper sleeve of the
+  video is not included.
 
 ## What the number depends on
 
@@ -116,7 +137,8 @@ In the video the front end stops short, which leaves a ledge in the packet.
 |---|---|
 | `foldbbox/fold_planner.py` | the app (Newton ViewerGL and ImGui) |
 | `foldbbox/fold_plan.py` | plan format, runner and command line: `python foldbbox/fold_plan.py plans/reference-video.json` |
-| `foldbbox/fitted_fold.py` | folds the fitted sheet on its own mesh, and its live cloth |
+| `foldbbox/fitted_fold.py` | folds the fitted sheet and pillowcases on their own mesh, and the live cloth of these and of sets |
+| `foldbbox/set_fold.py` | places finished runs on each other and folds them together |
 | `foldbbox/fitted_cloth.py` | cuts, sews and settles the fitted sheet; `fitted_152x203x35.npz` is the stored result |
 | `foldbbox/bends.py` | draws folds so that layers never cross |
 | `foldbbox/cloth_sim.py` | the live cloth behind *Turn into cloth* (Warp) |

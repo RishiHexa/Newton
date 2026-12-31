@@ -45,12 +45,15 @@ import warp as wp
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fold_bbox import Params  # noqa: E402
 from fold_line import LineFold, k_line_hinge, line_frame, sample  # noqa: E402
-from fitted_fold import FittedPacket, settle as settle_fitted  # noqa: E402
+from fitted_fold import Cases, FittedPacket, settle as settle_fitted  # noqa: E402
+from set_fold import SetPacket, body  # noqa: E402
 from fold_warp import _FIELDS_F, _FIELDS_I, WarpFold  # noqa: E402
 
 SIDES = {"left": (0, False), "right": (0, True), "front": (1, False), "back": (1, True)}   # axis, far side?
 OPPOSITE = {"left": "right", "right": "left", "front": "back", "back": "front"}
-KINDS = ("board", "half", "edge", "flap", "roll", "wrap", "line")
+KINDS = ("board", "half", "edge", "flap", "roll", "wrap", "line", "place")
+AT = ("front", "middle", "back")        # where a run is placed in a set
+MY_RUNS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plans", "my-runs")
 MAX_CELLS = 1_600_000
 MAX_FOLDS = 60
 
@@ -68,7 +71,9 @@ def default_plan() -> dict:
     """The fold in the reference video, as a sequence."""
     return {
         "name": "Reference video",
-        "sheet": {"w": 2280.0, "l": 2540.0, "t": 0.35, "drop": 0.0},      # drop: wall of a fitted sheet
+        "sheet": {"w": 2280.0, "l": 2540.0, "t": 0.35, "drop": 0.0,       # drop: wall of a fitted sheet
+                  "cases": 0.0},                                         # number of pillowcases w x l, 0 = a sheet
+        "set": False,                                                    # True: saved runs placed on each other
         "board": {"w": 225.0, "l": 420.0, "t": 2.0, "dx": 0.0, "dy": 0.0,
                   "left": None, "front": None,      # distance from the cloth's edges; None = centred (+ dx, dy)
                   "turned": False, "foldable": True},
@@ -151,7 +156,7 @@ def run_of(plan: dict) -> int | None:
 
 def blank_plan(old: dict) -> dict:
     """Start of a run the user defines from scratch: the same sheet, board size and cloth, and no folds yet."""
-    d = normalise(dict(old, name="My run", steps=[]))
+    d = normalise(dict(old, name="My run", steps=[], set=False))
     d["board"].update(dx=0.0, dy=0.0, left=None, front=None)
     return d
 
@@ -175,6 +180,7 @@ def new_step(kind: str) -> dict:
         "flap": {"kind": "flap", "side": "right", "depth": 300.0, "pct": False, "times": 1},
         "roll": {"kind": "roll", "side": "back", "times": 1},
         "wrap": {"kind": "wrap", "axis": "x", "method": "fold"},
+        "place": {"kind": "place", "run": "", "at": "front", "turned": False},      # run: file name in My runs
         "line": {"kind": "line", "a": None, "b": None, "flip": "L"},   # None: a corner of the packet, set on run
     }[kind])
 
@@ -254,7 +260,7 @@ def normalise(d: dict) -> dict:
     if not isinstance(d, dict) or not isinstance(d.get("steps"), list):
         raise PlanError("This file is not a fold plan (no list of steps).")
     base = default_plan()
-    out = {"name": str(d.get("name") or "Untitled plan")}
+    out = {"name": str(d.get("name") or "Untitled plan"), "set": bool(d.get("set"))}
     for sec in ("sheet", "board", "cloth"):
         got = d.get(sec) or {}
         if not isinstance(got, dict):
@@ -279,6 +285,10 @@ def normalise(d: dict) -> dict:
             raise PlanError(f"Step {i}: unknown side '{t['side']}'.")
         if t["kind"] == "wrap" and (t["axis"] not in ("x", "y") or t["method"] not in ("fold", "roll")):
             raise PlanError(f"Step {i}: unknown wrap direction or method.")
+        if t["kind"] == "place":
+            t.update(run=os.path.basename(str(t["run"])), turned=bool(t["turned"]))
+            if t["at"] not in AT:
+                raise PlanError(f"Step {i}: unknown place '{t['at']}'.")
         if t["kind"] == "line":
             for k in "ab":
                 q = t[k]
@@ -327,8 +337,22 @@ def board_size(plan: dict):
     return (b["l"], b["w"]) if b["turned"] else (b["w"], b["l"])
 
 
+def kind_of(plan: dict) -> str:
+    """flat, fitted, cases (pillowcases) or set."""
+    s = plan["sheet"]
+    return "set" if plan.get("set") else "cases" if s.get("cases", 0) >= 1 else "fitted" if s.get("drop", 0) > 0 else "flat"
+
+
 def is_fitted(plan: dict) -> bool:
-    return plan["sheet"].get("drop", 0.0) > 0
+    return kind_of(plan) == "fitted"
+
+
+def check_cases(plan: dict):
+    s = plan["sheet"]
+    if min(s["w"], s["l"]) < 100 or max(s["w"], s["l"]) > 1500:
+        raise PlanError("A pillowcase must be between 100 and 1500 mm wide and long.")
+    if s["cases"] > 6:
+        raise PlanError("At most 6 pillowcases can be folded together.")
 
 
 def check_fitted(plan: dict):
@@ -366,7 +390,7 @@ def plan_params(plan: dict) -> Params:
 
 def rounding_notes(plan: dict) -> list[tuple]:
     """Sizes the grid cannot represent exactly: what was typed -> what is folded."""
-    if is_fitted(plan):
+    if kind_of(plan) != "flat":
         return []                           # folded on its own mesh, any size is exact
     r = plan_res(plan)
     out = []
@@ -728,7 +752,9 @@ def step_folds(pk: Packet, s: dict):
     """Carry out one step. Yields a record after every single fold, or None while working one out."""
     kind = s["kind"]
     if isinstance(pk, FittedPacket) and kind in ("board", "edge", "roll", "wrap"):
-        raise PlanError("A fitted sheet is folded without a board here. Remove this step, or use half, flap or line.")
+        raise PlanError("There is no board for this kind of sheet. Remove this step, or use half, flap or line.")
+    if kind == "place":
+        raise PlanError("Runs can only be placed in a set.")
     if kind in ("edge", "roll", "wrap") and not pk.has_board:
         raise PlanError("This fold uses the board's edges. Move it after 'Place the board'.")
     if kind == "line":
@@ -885,6 +911,47 @@ def _wrap(pk: Packet, axis: int, method: str, ease=()):
         raise PlanError("Nothing sticks out past the board in this direction, so there is nothing to wrap.")
 
 
+# ------------------------------------------------------------------ sets
+_names: dict[str, tuple] = {}           # file of a run -> (time it was saved, its name)
+_bodies: dict[str, dict] = {}           # plan of a run -> its finished packet, for this session
+
+
+def run_name(file: str) -> str:
+    """Name of a saved run."""
+    if not file:
+        return "a run"
+    path = os.path.join(MY_RUNS, file)
+    try:
+        t = os.path.getmtime(path)
+        if _names.get(file, (None,))[0] != t:
+            _names[file] = t, load_plan(path)["name"]
+        return _names[file][1]
+    except (OSError, PlanError):
+        return file
+
+
+def _body(file: str):
+    """Generator: folds a saved run and returns its finished packet, see set_fold.body."""
+    if not file:
+        raise PlanError("Choose the run to place.")
+    if not os.path.exists(os.path.join(MY_RUNS, file)):
+        raise PlanError(f"The run {file} is not in My runs any more. Choose another one.")
+    plan = load_plan(os.path.join(MY_RUNS, file))
+    if plan["set"]:
+        raise PlanError(f"{plan['name']} is a set itself. Place its runs instead.")
+    key = json.dumps({k: v for k, v in plan.items() if k != "name"})
+    if key not in _bodies:
+        run = PlanRun(plan)
+        while run.advance():
+            yield None
+        if not run.ok:
+            raise PlanError(f"{plan['name']} cannot be folded. {run.error[1]}")
+        while len(_bodies) >= 8:
+            del _bodies[next(iter(_bodies))]
+        _bodies[key] = body(run)
+    return _bodies[key]
+
+
 # ------------------------------------------------------------------ runner
 def mm_text(v: float) -> str:
     return f"{v:.0f} mm" if abs(v - round(v)) < 0.05 else f"{v:.1f} mm"
@@ -899,7 +966,8 @@ class PlanRun:
 
     def __init__(self, plan: dict, device=None, fmt=mm_text, light: bool = False):
         self.light = light                      # sizes only: no 3D states (several times faster)
-        self.fitted = is_fitted(plan)
+        self.kind = kind_of(plan)
+        self.mesh = self.kind != "flat"         # folded on its own mesh, not on the grid
         self.plan, self.fmt = copy.deepcopy(plan), fmt
         self.states: list[dict] = []
         self.error: tuple[int, str] | None = None
@@ -933,7 +1001,7 @@ class PlanRun:
 
     def _push(self, rec, final: bool = False):
         # cloth-like: the collision fix takes seconds, so only the finished packet gets it (stages: check only)
-        if not self.fitted:
+        if not self.mesh:
             self.packet.grid.max_fix_iter = 60 if final else 0
         if self.light:
             self.states.append({"step": self._step, "rec": rec})
@@ -946,10 +1014,17 @@ class PlanRun:
     def _go(self, device):
         self._step = -1
         p = self.params = plan_params(self.plan)
+        if self.kind == "set":
+            yield from self._assemble(p)
+            return
         n_board = sum(s["kind"] == "board" for s in self.plan["steps"])
         if n_board > 1:
             raise PlanError("The board can only be placed once. Remove the extra 'Place the board' step.")
-        if self.fitted:
+        if self.kind == "cases":
+            check_cases(self.plan)
+            sheet = Cases(p.sheet_w, p.sheet_l, int(self.plan["sheet"]["cases"]), p.cloth_t * p.loft)
+            pk = self.packet = FittedPacket(sheet, sheet.x, p, self.plan["cloth"]["press_flat"], PlanError)
+        elif self.kind == "fitted":
             check_fitted(self.plan)
             sheet, x = yield from settle_fitted(p.sheet_w, p.sheet_l, self.plan["sheet"]["drop"])
             pk = self.packet = FittedPacket(sheet, x, p, self.plan["cloth"]["press_flat"], PlanError)
@@ -960,7 +1035,7 @@ class PlanRun:
         yield
         for i, s in enumerate(self.plan["steps"]):
             self._step = i
-            if s["kind"] == "board" and not self.fitted:
+            if s["kind"] == "board" and not self.mesh:
                 b = self.plan["board"]
                 pk.place_board(b["dx"], b["dy"], p.board_w, p.board_l, self.fmt, b["left"], b["front"])
                 self._push(None)
@@ -970,14 +1045,33 @@ class PlanRun:
                 if rec is not None:
                     self._push(rec)
                 yield
-        if p.model != "cad" and not self.fitted and not self.light and pk.free is None and self.states[-1]["rec"] is not None:
+        if p.model != "cad" and not self.mesh and not self.light and pk.free is None and self.states[-1]["rec"] is not None:
             rec = self.states.pop()["rec"]
             self._push(rec, final=True)
+
+    def _assemble(self, p):
+        """A set: every run is folded first, then laid on the pile."""
+        pk = self.packet = SetPacket(p, PlanError)
+        if not self.plan["steps"]:
+            raise PlanError("Add the first run of the set.")
+        for i, s in enumerate(self.plan["steps"]):
+            self._step = i
+            if s["kind"] == "place":
+                b = yield from _body(s["run"])
+                pk.place(b, run_name(s["run"]), s["at"], s["turned"])
+                self._push(None)
+                yield
+                continue
+            if not pk.names:
+                raise PlanError("Place a run before the first fold.")
+            for rec in step_folds(pk, s):
+                self._push(rec)
+                yield
 
     def summary(self) -> dict:
         def r(b):
             return {"x": round(b[0], 1), "y": round(b[1], 1), "h": round(b[2], 1)}
-        rows = [{"step": s["step"] + 1, "action": ("Halved fitted sheet" if self.fitted else "Flat sheet")
+        rows = [{"step": s["step"] + 1, "action": {"fitted": "Halved fitted sheet", "cases": "Pillowcases"}.get(self.kind, "Flat sheet")
                  if s["step"] < 0 else
                  describe(self.plan["steps"][s["step"]], self.fmt), "bbox_mm": r(s["bbox"])} for s in self.states]
         end = self.states[-1] if self.states else {}
@@ -1115,6 +1209,8 @@ def describe(s: dict, fmt=mm_text) -> str:
     rep = f", {n} times" if n > 1 else ""
     if k == "board":
         return "Place the board"
+    if k == "place":
+        return f"Place {run_name(s['run'])}"
     if k == "half":
         return f"Fold in half, {s['side']} over {OPPOSITE[s['side']]}{rep}"
     if k == "edge":
@@ -1159,7 +1255,7 @@ def settle_start(pk: Packet) -> dict:
 def compare(plan: dict, out_dir: str, models=("cad", "cloth", "settle"), log=lambda *_: None) -> dict:
     """Run the plan through each model. results.json is rewritten after every model, so another process can
     follow the progress; the final geometry of each goes to <model>.npz."""
-    if is_fitted(plan):
+    if kind_of(plan) != "flat":
         raise PlanError("The models can only be compared for a flat sheet.")
     os.makedirs(out_dir, exist_ok=True)
     res = {"rows": {}, "finished": False}

@@ -37,7 +37,7 @@ from fold_line import flip_side_counts, line_frame  # noqa: E402
 from view_fold import _clip_halfplane, _clip_line_to_rect, box_edges, grid_indices, vertex_normals  # noqa: E402
 
 MM = 1e-3
-MY_RUNS = os.path.join(os.path.dirname(HERE), "plans", "my-runs")      # runs saved from the app
+MY_RUNS = fp.MY_RUNS        # runs saved from the app
 UNITS = {"mm": (1.0, 1), "cm": (10.0, 2), "in": (25.4, 2)}     # mm per unit, decimals
 
 INK, MUTED, PANEL, FIELD, LINE = "#18232E", "#566676", "#F6F8FA", "#FFFFFF", "#CDD6DE"
@@ -50,14 +50,25 @@ SHEETS = [("Single, 60 x 90 in", 1520, 2280), ("Double, 90 x 100 in", 2286, 2540
           ("King, 108 x 108 in", 2740, 2740)]
 FITTED = [("Single, 90 x 200 x 30 cm", 900, 2000, 300), ("Double, 137 x 190 x 35 cm", 1370, 1900, 350),
           ("Queen, 152 x 203 x 35 cm", 1520, 2030, 350), ("King, 183 x 203 x 38 cm", 1830, 2030, 380)]
+CASES = [("Standard, 48 x 73 cm", 480, 730), ("UK, 50 x 75 cm", 500, 750), ("King, 50 x 90 cm", 500, 900)]
 PART_RGB = ((0.16, 0.42, 0.66), (0.93, 0.62, 0.22), (0.86, 0.33, 0.28), (0.30, 0.62, 0.45))     # fitted_fold.PARTS
+SET_RGB = ((0.30, 0.62, 0.45), (0.93, 0.62, 0.22), (0.86, 0.33, 0.28), (0.55, 0.42, 0.72), (0.40, 0.62, 0.72),
+           (0.72, 0.60, 0.42), (0.85, 0.50, 0.62))         # items of a set; its boards are blue
 ADD = [("half", "Fold in half", "The whole packet, one side over the other"),
        ("flap", "Fold a flap", "A set depth from one side, or a share of the size"),
        ("edge", "Fold over the board", "What sticks out past one board edge"),
        ("roll", "Roll the board", "Turn the board over with the cloth around it"),
        ("wrap", "Wrap to board size", "Repeat until nothing sticks out"),
        ("line", "Fold along a line", "Any angle, drawn on the top view"),
-       ("board", "Place the board", "Only once per plan")]
+       ("board", "Place the board", "Only once per plan"),
+       ("place", "Place a run", "The finished packet of one of My runs, on top of the pile")]
+KINDS = [("flat", "Flat"), ("fitted", "Fitted"), ("cases", "Pillowcases"), ("set", "Set")]
+
+
+def works(kind: str, step: str) -> bool:
+    """Can this step be used for this kind of sheet?"""
+    return step in {"flat": ("board", "half", "edge", "flap", "roll", "wrap", "line"),
+                    "set": ("place", "half", "flap", "line")}.get(kind, ("half", "flap", "line"))
 SIDE_OPTS = [("left", "Left"), ("right", "Right"), ("front", "Front"), ("back", "Back")]
 
 
@@ -187,7 +198,7 @@ class Geo:
     def draw_cloth(self, v, opacity: float):
         v.log_mesh("cloth", self.cloth, self.idx, normals=self.cloth_n, backface_culling=False, color=self.rgb,
                    roughness=0.95, metallic=0.0, opacity=opacity)
-        for k in range(len(PART_RGB)):                  # left over from a fitted sheet
+        for k in range(1 + len(SET_RGB)):               # left over from another kind of sheet
             old = v.objects.get(v._qualify(f"part{k}"))
             if old is not None:
                 old.hidden = True
@@ -274,7 +285,7 @@ class LiveGeo(Geo):
 
 
 class FittedGeo(Geo):
-    """One state of a fitted sheet: its own mesh, drawn as one surface."""
+    """One state of a fitted sheet, pillowcases or a set: its own mesh, drawn as one surface or in parts."""
     rgb = tuple(0.80 * c for c in CLOTH_RGB)        # less bright, so the gathers show
 
     def __init__(self, st: dict):
@@ -288,7 +299,12 @@ class FittedGeo(Geo):
         def tris(f):
             return wp.array(f.ravel().astype(np.int32), dtype=wp.int32, device=dev)
         self.idx = tris(st["faces"])
-        self.parts = [tris(st["faces"][st["part"] == k]) for k in range(len(PART_RGB))]
+        parts = [int(k) for k in np.unique(st["part"])]
+        rgb = SET_RGB if "hard" in st else PART_RGB
+        self.parts = []                                 # first and last point, triangles, colour
+        for k in parts:
+            f = st["faces"][st["part"] == k]
+            self.parts.append((int(f.min()), int(f.max()) + 1, tris(f - f.min()), BOARD_RGB if k < 0 else rgb[k % len(rgb)]))
         self.coloured = False
         self.cloth, self.cloth_n, self.sum = (wp.zeros(len(st["pos"]), dtype=wp.vec3, device=dev) for _ in range(3))
 
@@ -298,16 +314,20 @@ class FittedGeo(Geo):
         wp.launch(fitted_fold.k_scale, len(x), [x, self.sum, MM, self.cloth, self.cloth_n], device=x.device)
 
     def draw_cloth(self, v, opacity: float):
-        super().draw_cloth(v, opacity)
-        if self.coloured:
-            v.objects[v._qualify("cloth")].hidden = True
-            for k, idx in enumerate(self.parts):
-                v.log_mesh(f"part{k}", self.cloth, idx, normals=self.cloth_n, backface_culling=False, color=PART_RGB[k],
-                           roughness=0.95, metallic=0.0, opacity=opacity)
+        if not self.coloured:
+            super().draw_cloth(v, opacity)
+            return
+        for name in ["cloth"] + [f"part{k}" for k in range(len(self.parts), 1 + len(SET_RGB))]:
+            old = v.objects.get(v._qualify(name))       # left over from another picture
+            if old is not None:
+                old.hidden = True
+        for k, (a, b, idx, rgb) in enumerate(self.parts[:1 + len(SET_RGB)]):
+            v.log_mesh(f"part{k}", self.cloth[a:b], idx, normals=self.cloth_n[a:b], backface_culling=False, color=rgb,
+                       roughness=0.95, metallic=0.0, opacity=opacity)
 
 
 class FittedLive(FittedGeo, LiveGeo):
-    """The fitted sheet as live cloth."""
+    """A sheet folded on its own mesh, as live cloth."""
 
     SUBSTEPS = 4            # many more points, so fewer pictures a second: each one moves further
 
@@ -329,7 +349,7 @@ def top_view(st: dict, res: float):
         x0, x1, y0, y1, h = st["bbox_extents_mm"]
         c = max(max(x1 - x0, y1 - y0) / 120.0, 1.5 * res)
         if "faces" in st:                               # its points lie further apart than the grid
-            c = max(1.5 * c, 10.0)
+            c = max(1.5 * c, 16.0 if "hard" in st else 10.0)
 
         def runs(P, z):
             i, j = (np.floor((P[:, k] - o) / c).astype(int) for k, o in ((0, x0), (1, y0)))
@@ -357,14 +377,14 @@ class App:
         self.home = (json.dumps(fp.normalise(fp.RUNS[0][1]())), None)      # what Reset goes back to: plan, file
         self.drawing, self.tool, self.draft = False, "line", None    # 2D drawing: on?, tool, fold line not yet folded
         self.draft_on = None                                         # the state the draft was drawn on
-        self.mine = self.list_runs()
+        self.mine, self.items_of, self.items = self.list_runs(), None, []
         self.unit = "mm"
         self.undo, self.redo = [], []
         self.sel = None                 # selected step, or None = follow the finished packet
         self.vi = None                  # state shown (index into run.states), None = last
         self.edit = {}                  # text being typed, not yet applied
         self.disp, self.free_area = (1600, 900), (400, 1250, 60, 800)      # window; part not under panels (px)
-        self.coloured = False           # fitted sheet: every layer in its own colour
+        self.coloured = fp.kind_of(plan) == "set"       # every layer, or item of a set, in its own colour
         self.see, self.toast = False, ("", 0.0, False)
         self.drag = None
         self.dialog = None
@@ -385,9 +405,14 @@ class App:
         return self.paths.get(self.doc)
 
     @property
-    def fitted(self) -> bool:
-        """The plan being edited is for a fitted sheet."""
-        return fp.is_fitted(self.plan)
+    def kind(self) -> str:
+        """What the plan being edited folds: flat, fitted, cases or set."""
+        return fp.kind_of(self.plan)
+
+    @property
+    def mesh(self) -> bool:
+        """It is folded on its own mesh, without a board."""
+        return self.kind != "flat"
 
     @property
     def unsaved(self) -> bool:
@@ -443,6 +468,8 @@ class App:
         """Show another plan. home: Reset comes back to it."""
         self.doc = max(self.paths) + 1
         self.paths[self.doc], self.saves[self.doc] = path, json.dumps(plan)
+        if fp.kind_of(plan) != self.kind:
+            self.coloured = fp.kind_of(plan) == "set"
         self.plan, self.sel, self.vi, self.draft = plan, None, None, None
         self.edit.clear()
         self.changed()
@@ -610,7 +637,7 @@ class App:
     def shown_state(self) -> dict:
         """The step on screen, with cloth spanning hollows. Its size is the exact one."""
         st, p = self.run.states[self.view_i], self.run.params
-        if self.run.fitted:
+        if self.run.mesh:
             return st
         old = self.bridged.get(self.view_i)
         if old is None or old[0] is not st:
@@ -628,7 +655,7 @@ class App:
         st, c = self.shown_state(), self.plan["cloth"]
         look = {"soft": c["soft"], "press": c["live_kpa"], "crease": c["wrinkle"]}
         try:
-            geo = FittedLive(st, **look) if self.run.fitted else \
+            geo = FittedLive(st, **look) if self.run.mesh else \
                 LiveGeo(st, self.run.shape, p.board_t, float(st["th"][0]), p.res, elasticity=c["elasticity"], **look)
         except (RuntimeError, MemoryError) as ex:       # the graphics card is out of memory
             print(ex, file=sys.stderr)
@@ -638,7 +665,16 @@ class App:
 
     # ---------------------------------------------------------------- 3D scene
     def draw_scene(self):
-        if not self.redraw or self.run is None or not self.run.states:
+        if not self.redraw or self.run is None:
+            return
+        if not self.run.states:                     # nothing folded yet: an empty table, not the last picture
+            self.redraw = False
+            for name in ["cloth", "board", "next_part"] + [f"part{k}" for k in range(1 + len(SET_RGB))]:
+                old = self.v.objects.get(self.v._qualify(name))
+                if old is not None:
+                    old.hidden = True
+            for name in ("bbox", "next_line"):
+                self.v.log_lines(name, None, None, None)
             return
         self.redraw = False
         if self.shown:
@@ -646,11 +682,11 @@ class App:
         else:
             st = self.run.states[self.view_i]
             if self.geo_key is not st:
-                self.geo_key, self.geo = st, FittedGeo(st) if self.run.fitted else \
+                self.geo_key, self.geo = st, FittedGeo(st) if self.run.mesh else \
                     Geo(self.shown_state(), self.run.shape, self.run.params.board_t, float(st["th"][0]),
                         self.run.params.res)
             geo = self.geo
-        if self.run.fitted:
+        if self.run.mesh:
             geo.coloured = self.coloured
         # see through: many layers add up, so each one gets fainter the thicker the packet is
         layers = max(1.0, geo.ext[4] / MM / (self.plan["sheet"]["t"] * self.plan["cloth"]["loft"]))
@@ -677,10 +713,11 @@ class App:
         """What happened to reach state i, for one single fold (a step can hold several)."""
         st = self.run.states[i]
         if st["step"] < 0:
-            return "Lay the halved sheet down" if self.run.fitted else "Lay the sheet flat"
+            return {"fitted": "Lay the halved sheet down", "cases": "Lay the pillowcases on each other"}.get(
+                self.run.kind, "Lay the sheet flat")
         rec, step = st["rec"], self.run.plan["steps"][st["step"]]
         if rec is None:
-            return "Place the board"
+            return fp.describe(step, self.fmt)
         if "axis" in rec:
             side = (("left", "right"), ("front", "back"))[rec["axis"]][int(rec["far"])]
             t = f"Fold {side} part to the {fp.OPPOSITE[side]}"
@@ -1124,12 +1161,12 @@ class App:
         P = self.plan
         ig.dummy((0, 4 * s))
         self.heading("Sheet")
-        kind = self.seg("fitted", [(False, "Flat sheet"), (True, "Fitted sheet")], self.fitted)
-        if kind != self.fitted:
+        kind = self.seg("kind", KINDS, self.kind)
+        if kind != self.kind:
             self.switch_sheet(kind)
             P = self.plan
-        if self.fitted:
-            self.ui_fitted()
+        if self.mesh:
+            {"fitted": self.ui_fitted, "cases": self.ui_cases, "set": self.ui_set}[self.kind]()
             ig.dummy((0, 4 * s))
             self.ui_sequence()
             ig.dummy((0, 6 * s))
@@ -1162,19 +1199,19 @@ class App:
         if ig.collapsing_header("Cloth and accuracy"):
             self.ui_cloth()
 
-    def switch_sheet(self, fitted: bool):
-        """Change between a flat and a fitted sheet. The folds that work on both stay; Undo brings the rest back."""
+    def switch_sheet(self, kind: str):
+        """Change what is folded. The folds that work on both stay; Undo brings the rest back. A set starts empty."""
         q = copy.deepcopy(self.plan)
-        if fitted:
-            _, w, l_, drop = FITTED[2]
-            q["sheet"].update(w=float(w), l=float(l_), drop=float(drop))
-            q["steps"] = [t for t in q["steps"] if t["kind"] in ("half", "flap", "line")]
-        else:
-            q["sheet"].update(w=float(SHEETS[2][1]), l=float(SHEETS[2][2]), drop=0.0)
+        size = {"fitted": FITTED[2][1:], "cases": (*CASES[0][1:], 0)}.get(kind, (*SHEETS[2][1:], 0))
+        q["sheet"].update(zip(("w", "l", "drop"), map(float, size)), cases=2.0 if kind == "cases" else 0.0)
+        q["set"] = kind == "set"
+        q["steps"] = [] if "set" in (kind, self.kind) else [t for t in q["steps"] if works(kind, t["kind"])]
+        if q["set"]:
+            q["name"] = "My set"
         gone = len(self.plan["steps"]) - len(q["steps"])
         self.set_plan(q, None, home=False)
         if gone:
-            self.say(f"{gone} step{'s' * (gone > 1)} that need the board left out. Undo brings them back.")
+            self.say(f"{gone} step{'s' * (gone > 1)} left out. Undo brings {'them' if gone > 1 else 'it'} back.")
 
     def ui_fitted(self):
         ig, d = self.ig, self.plan["sheet"]
@@ -1188,6 +1225,38 @@ class App:
             ig.end_combo()
         self.dims(d, [("w", "Mattress width"), ("l", "Mattress length"), ("drop", "Wall height"), ("t", "Thickness")], 2)
         self.text("Starts halved, one end tucked into the other, with the elastic pulled in.", MUTED, size=14)
+
+    def ui_cases(self):
+        ig, d = self.ig, self.plan["sheet"]
+        cur = next((n for n, *q in CASES if [d["w"], d["l"]] == q), "Custom size")
+        ig.set_next_item_width(-1)
+        if ig.begin_combo("##cases", cur):
+            for n, w, l_ in CASES:
+                if ig.selectable(n, n == cur)[0]:
+                    d.update(w=float(w), l=float(l_))
+                    self.changed()
+            ig.end_combo()
+        self.dims(d, [("w", "Width"), ("l", "Length"), ("t", "Thickness")])
+        ig.align_text_to_frame_padding()
+        self.text("Pillowcases folded together", MUTED, size=14, wrap=False)
+        ig.same_line()
+        n = int(d["cases"])
+        if self.button(" - ##cases", enabled=n > 1):
+            n -= 1
+        ig.same_line()
+        self.text(str(int(d["cases"])), INK, self.f_num, wrap=False)
+        ig.same_line()
+        if self.button(" + ##cases", enabled=n < 6):
+            n += 1
+        if n != d["cases"]:
+            d["cases"] = float(n)
+            self.changed()
+        self.text("Each one is a bag of two layers. The opening is at the back.", MUTED, size=14)
+
+    def ui_set(self):
+        self.text("Saved runs placed on each other, then folded together. The first one lies at the bottom and is the "
+                  "one that closes over the others. A change to a saved run shows here the next time the set is folded.",
+                  MUTED, size=14)
 
     def ui_board_place(self):
         """Board position as the distance from the cloth's left and front edges (kept as an offset from centre)."""
@@ -1231,7 +1300,7 @@ class App:
         if self.button("Add a fold", True, w=102 * s):
             ig.open_popup("add")
         ig.same_line(0, 6 * s)
-        if self.button("Templates", enabled=not self.fitted, w=96 * s, tip="Replace the sequence with a ready-made one"):
+        if self.button("Templates", enabled=not self.mesh, w=96 * s, tip="Replace the sequence with a ready-made one"):
             ig.open_popup("templates")
         if ig.begin_popup("templates"):
             for name, seq in fp.TEMPLATES.items():
@@ -1244,7 +1313,7 @@ class App:
         if ig.begin_popup("add"):
             for kind, name, hint in ADD:
                 off = kind == "board" and any(q["kind"] == "board" for q in steps)
-                if off or self.fitted and kind not in ("half", "flap", "line"):
+                if off or not works(self.kind, kind):
                     continue
                 p = ig.get_cursor_screen_pos()
                 if ig.selectable(f"##add{kind}", False, 0, (0, 44 * s))[0]:
@@ -1263,8 +1332,18 @@ class App:
         steps = self.plan["steps"]
         at = len(steps) if self.sel is None else self.sel + 1
         steps.insert(at, fp.new_step(kind))
+        if kind == "place":                 # the first run that is not in the set yet
+            used, free = {q["run"] for q in steps if q["kind"] == "place"}, self.placeable()
+            steps[at]["run"] = next((f for _, f in free if f not in used), free[0][1] if free else "")
         self.sel = at
         self.changed()
+
+    def placeable(self) -> list[tuple]:
+        """(name, file name) of the saved runs that can be an item of a set."""
+        if self.mine is not self.items_of:          # looked up again when a run was saved
+            self.items_of, self.items = self.mine, [(n, os.path.basename(p)) for n, p in self.mine
+                                                    if not fp.load_plan(p)["set"]]
+        return self.items
 
     def remove(self, i: int):
         del self.plan["steps"][i]
@@ -1357,6 +1436,21 @@ class App:
         if k == "edge":
             self.text("Gap between board edge and fold", MUTED, size=14)
             st["gap"] = self.number(f"gap{i}", st["gap"], self.unit, unit_k, dec, half)
+        if k == "place":
+            ig.set_next_item_width(-1)
+            if ig.begin_combo("##run", fp.run_name(st["run"])):
+                for name, file in self.placeable():
+                    if ig.selectable(f"{name}##{file}", file == st["run"])[0]:
+                        st["run"] = file
+                ig.end_combo()
+            if any(q["kind"] == "place" for q in self.plan["steps"][:i]):
+                self.text("Where on the first run", MUTED, size=14)
+                st["at"] = self.seg("at", [("front", "Front end"), ("middle", "Middle"), ("back", "Back end")], st["at"])
+            st["turned"] = ig.checkbox("Turn 90\u00b0", st["turned"])[1]
+            if self.button("Open this run", enabled=os.path.exists(os.path.join(MY_RUNS, st["run"])) and bool(st["run"]),
+                           tip="Look at it or change its folds. Undo comes back here."):
+                self.open(os.path.join(MY_RUNS, st["run"]))
+                return
         if k == "wrap":
             st["axis"] = self.seg("axis", [("x", "Left and right"), ("y", "Front and back")], st["axis"])
             st["method"] = self.seg("method", [("fold", "Fold flaps over"), ("roll", "Roll the board")], st["method"])
@@ -1401,14 +1495,18 @@ class App:
     def ui_cloth(self):
         ig, c = self.ig, self.plan["cloth"]
         old = json.dumps(c)
-        if not self.fitted:
+        if not self.mesh:
             self.text("Method", MUTED, size=14)
             c["model"] = self.seg("model", [("cad", "Exact fold"), ("cloth", "Cloth-like")], c["model"])
             self.text("Exact fold treats the cloth as sheet metal. Cloth-like also separates overlapping layers and "
                       "squashes them under a press.", MUTED, size=14)
         w = ig.get_content_region_avail().x * 0.36
         rows = [("loft", "Layer looseness (1 = pressed)", "", 2), ("bend", "Fold edge roundness (0 = crease)", "", 2)]
-        if self.fitted:
+        if self.kind == "set":
+            self.text("The thickness of the layers comes from each run.", MUTED, size=14)
+            self.ui_live()
+            return
+        if self.mesh:
             rows = rows[:1]
         elif c["model"] == "cloth":
             rows += [("press_kpa", "Press", "kPa", 1), ("loft_free", "Loose / pressed thickness", "", 2)]
@@ -1417,7 +1515,7 @@ class App:
             ig.same_line()
             self.text(label, INK, wrap=False)
         c["press_flat"] = ig.checkbox("Press out air gaps after each fold", c["press_flat"])[1]
-        if not self.fitted:
+        if not self.mesh:
             self.ui_precision(c, w)
         if json.dumps(c) != old:
             self.changed()
@@ -1451,7 +1549,7 @@ class App:
                 ("soft", "Fabric softness", 0.8, f"{100 * c['soft']:.0f} %",
                  "Part of the thickness that pressure can squeeze. 0 = card, 30 = sheet, 60 = fleece"),
                 ("wrinkle", "Wrinkle height", 8.0, f"{c['wrinkle']:.1f} mm", "0 = ironed smooth")):
-            if key == "elasticity" and self.fitted:
+            if key == "elasticity" and self.mesh:
                 continue
             self.text(f"{name}: {show}", INK, wrap=False)
             ig.set_next_item_width(-1.0)
@@ -1501,7 +1599,7 @@ class App:
                 self.text(f"Looking for a board size that suits the cloth, {self.clean.tried} tried", MUTED, size=14)
                 if self.button("Stop"):
                     self.clean = None
-            elif not self.fitted and self.button("Make a clean fold", enabled=not self.busy(),
+            elif not self.mesh and self.button("Make a clean fold", enabled=not self.busy(),
                              tip="Find the nearest board size that leaves no part-layers, so the packet is flat"):
                 self.clean_note = ("", False)
                 self.clean = fp.CleanFold(self.plan, self.fmt)
@@ -1509,9 +1607,10 @@ class App:
                 self.text(self.clean_note[0], RED if self.clean_note[1] else INK, size=14)
             if self.live and self.live.sim.settled and self.view_i == len(self.run.states) - 1:
                 self.text(f"As soft cloth: {self.size(self.shown[2])}. The creases are random, so use the size above."
-                          + ("" if r.fitted else " That one is for cloth under a light hand (1 kPa)."), INK, size=14)
-            if r.fitted:
-                self.text("The height follows Layer looseness, which you choose. It is not a prediction.", MUTED, size=14)
+                          + ("" if r.mesh else " That one is for cloth under a light hand (1 kPa)."), INK, size=14)
+            if r.mesh:
+                self.text("The height follows Layer looseness" + (" of each run" if r.kind == "set" else "") +
+                          ", which you choose. It is not a prediction.", MUTED, size=14)
             now = self.which_run()
             if r.packet.eased:
                 self.text(f"Up to {self.fmt(max(map(abs, r.packet.eased)))} of cloth is eased into or out of a fold, "
@@ -1705,7 +1804,7 @@ class App:
         hint = {"board": "Drag the board to place it.", "flap": "Drag the fold line to change the flap.",
                 "line": "Drag the line to move it, or draw a new one. Shift keeps to 15\u00b0."
                 }.get(kind) if self.sel is not None else None
-        self.text(hint or ("Before this fold. The shaded side moves." if rec else "" if r.fitted else "Blue shows the board."), MUTED, size=14)
+        self.text(hint or ("Before this fold. The shaded side moves." if rec else "" if r.mesh else "Blue shows the board."), MUTED, size=14)
         W = ig.get_content_region_avail().x
         c = self.canvas(base, W, W * 0.92, "##top")
         live = self.sel is not None and kind in ("board", "line", "flap") and not self.busy()
@@ -1775,7 +1874,7 @@ class App:
         tool = self.tool if on_board else "line"
         # what to do now
         self.heading("Draw folds")
-        has = self.fitted or any(q["kind"] == "board" for q in steps)
+        has = self.mesh or any(q["kind"] == "board" for q in steps)
         self.right(((0 if has else 128 + 8) + (210 + 8 if on_board else 0) + 80) * s)
         if not has:
             if self.button("Place the board", enabled=at is not None, w=128 * s, tip="Put the board on the cloth at this point"):
@@ -1867,10 +1966,12 @@ class App:
         ig.same_line(0, 10 * s)
         if self.button("Solid cloth" if self.see else "See through", tip="Show what is inside the packet"):
             self.see, self.redraw = not self.see, True
-        if self.fitted:
+        if self.mesh:
             ig.same_line(0, 6 * s)
-            if self.button("One colour" if self.coloured else "Colour layers",
-                           tip="Outer panel blue, inner panel orange, inner walls red, outer walls green"):
+            tip = {"fitted": "Outer panel blue, inner panel orange, inner walls red, outer walls green",
+                   "cases": "Each pillowcase in its own colour",
+                   "set": "Each run in its own colour, stiffeners blue"}[self.kind]
+            if self.button("One colour" if self.coloured else "Colour items" if self.kind == "set" else "Colour layers", tip=tip):
                 self.coloured, self.redraw = not self.coloured, True
         ig.same_line(0, 10 * s)
         if self.live:
@@ -1902,8 +2003,8 @@ class App:
             kind = r.plan["steps"][st["step"]]["kind"] if st["step"] >= 0 else None
             n = sum(q["step"] == st["step"] for q in r.states[:i + 1])
             many = sum(q["step"] == st["step"] for q in r.states) > 1
-            title = ("Halved sheet" if r.fitted else "Flat sheet") if i == 0 else "Finished" if last else \
-                "Board placed" if kind == "board" else f"Step {st['step'] + 1}" + (f", fold {n}" if many else "")
+            title = {"fitted": "Halved sheet", "cases": "Pillowcases"}.get(r.kind, "Flat sheet") if st["step"] < 0 else \
+                "Finished" if last else "Board placed" if kind == "board" else f"Step {st['step'] + 1}" + (f", fold {n}" if many else "")
             b = st["bbox"]
             fg, fg2 = (FIELD, "#D5E0EA") if on else (INK, MUTED)
             dl.add_text(self.f_bold, 15 * s, (p.x + 9 * s, p.y + 5 * s), self.c(fg), title)

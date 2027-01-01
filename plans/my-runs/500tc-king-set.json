@@ -1,0 +1,72 @@
+{
+  "name": "500TC King set",
+  "set": true,
+  "sheet": {
+    "w": 2280.0,
+    "l": 2540.0,
+    "t": 0.35,
+    "drop": 0.0,
+    "cases": 0.0
+  },
+  "board": {
+    "w": 225.0,
+    "l": 420.0,
+    "t": 2.0,
+    "dx": 0.0,
+    "dy": 0.0,
+    "left": null,
+    "front": null,
+    "turned": false,
+    "foldable": true
+  },
+  "cloth": {
+    "model": "cad",
+    "loft": 1.0,
+    "bend": 1.0,
+    "press_kpa": 3.0,
+    "loft_free": 2.0,
+    "res": 0.0,
+    "press_flat": true,
+    "elasticity": 0.0,
+    "live_kpa": 1.0,
+    "soft": 0.3,
+    "wrinkle": 1.6,
+    "drape": true
+  },
+  "steps": [
+    {
+      "kind": "place",
+      "run": "500tc-king-flat-sheet.json",
+      "at": "front",
+      "turned": false,
+      "dist": 0.0
+    },
+    {
+      "kind": "open"
+    },
+    {
+      "kind": "place",
+      "run": "500tc-king-pillowcases.json",
+      "at": "distance",
+      "turned": false,
+      "dist": 300.0
+    },
+    {
+      "kind": "place",
+      "run": "500tc-king-fitted-sheet.json",
+      "at": "distance",
+      "turned": false,
+      "dist": 300.0
+    },
+    {
+      "kind": "close",
+      "side": "front"
+    },
+    {
+      "kind": "close",
+      "side": "back"
+    }
+  ],
+  "format": "fold-plan",
+  "version": 1
+}

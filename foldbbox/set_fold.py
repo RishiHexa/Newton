@@ -55,7 +55,8 @@ def body(run, undo: int = 0) -> dict:
             x, faces = np.concatenate([x, b]), np.concatenate([faces, f])
             thick, board = np.r_[thick, np.full(len(b), p.board_t)], np.r_[board, np.ones(len(b), bool)]
     solid = np.where(board, thick, run.params.cloth_t)      # without the air that Layer looseness stands for
-    return {"pos": np.asarray(x, float), "faces": faces, "thick": thick, "solid": solid, "board": board, "size": size}
+    return {"pos": np.asarray(x, float), "faces": faces, "thick": thick, "solid": solid, "board": board, "size": size,
+            "kind": run.kind}
 
 
 def press_needed(room: float, cloth: float, board: float, soft: float):
@@ -139,6 +140,7 @@ class SetPacket(FittedPacket):
         self.item, self.thick, self.board = np.zeros(0, int), np.zeros(0), np.zeros(0, bool)
         self.solid, self.sleeve = np.zeros(0), None
         self.names: list[str] = []
+        self.kinds: list[str] = []                          # flat, fitted or cases, for the colours on screen
         self.layer = p.cloth_t * p.loft
 
     def reopen(self, b: dict):
@@ -166,6 +168,7 @@ class SetPacket(FittedPacket):
             x[:, :2] -= lo
         k, n = len(self.names), len(self.x)
         self.names.append(name)
+        self.kinds.append(b["kind"])
         self.x, self.faces = np.concatenate([self.x, x]), np.concatenate([self.faces, b["faces"] + n])
         self.part = np.r_[self.part, np.where(b["board"][b["faces"][:, 0]], BOARD, k)]
         self.item = np.r_[self.item, np.full(len(x), k)]
@@ -257,16 +260,16 @@ class SetPacket(FittedPacket):
         The stiffener spreads the pressure, so the ends beside the band go down as far."""
         for v, what, lo in ((height, "The inside height of the sleeve", 1.0), (band, "The sleeve's width", 1.0)):
             if v < lo:
-                raise self.error(f"{what} must be at least {lo:g} mm.")
+                raise self.error(lambda fmt: f"{what} must be at least {fmt(lo)}.")
         if not 0.0 <= paper <= 5.0:
-            raise self.error("The paper of the sleeve must be between 0 and 5 mm thick.")
+            raise self.error(lambda fmt: f"The paper of the sleeve must be between 0 and {fmt(5)} thick.")
         x0, x1, y0, y1, high = self.state()["bbox_extents_mm"]
         mid, half = 0.5 * (y0 + y1), 0.5 * min(band, y1 - y0)
         cloth, board = self.stack(mid - half, mid + half)
         kpa = press_needed(height, cloth, board, soft)
         if kpa is None:
-            raise self.error(f"The sleeve is too low. This cloth and its stiffeners cannot be pressed below about "
-                             f"{board + (1.0 - soft) * cloth:.0f} mm. Use a higher sleeve or fewer layers.")
+            raise self.error(lambda fmt: "The sleeve is too low. This cloth and its stiffeners cannot be pressed below "
+                                         f"about {fmt(round(board + (1.0 - soft) * cloth))}. Use a higher sleeve or fewer layers.")
         loose, inner = self.x, min(high, height)
         self.x = loose * [1.0, 1.0, inner / high] + [0.0, 0.0, paper]
         self.sleeve = {"height": height, "paper": paper, "band": (mid - half, mid + half), "loose": loose,

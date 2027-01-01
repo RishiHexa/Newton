@@ -73,7 +73,7 @@ class Cases:
         case, f = case[used], f.reshape(-1, 3)
         self.x = np.concatenate([case + [0.0, 0.0, 2.0 * k * layer] for k in range(n)])
         self.faces = np.concatenate([f + k * len(case) for k in range(n)])
-        self._parts = np.repeat(np.arange(n) % len(PARTS), len(f))
+        self._parts = np.repeat(np.arange(n), len(f))
 
     parts = Fine.parts
 
@@ -158,6 +158,24 @@ def layer_map(x: np.ndarray, faces: np.ndarray) -> Map:
         m = np.lib.stride_tricks.sliding_window_view(q, 3, axis=ax).mean(-1)
     r.m = _spread(m, 3, 1)
     return r
+
+
+def solid_height(x: np.ndarray, faces: np.ndarray, solid: np.ndarray) -> float:
+    """Height of the thickest place with no air and no wrinkles: everything that lies there x its own thickness.
+    solid: that thickness per point, mm."""
+    r, p = Map(x[:, :2]), x[faces][:, :, :2]
+    a, b = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    area = 0.5 * np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+    return thickest(r, p.mean(1), area * solid[faces[:, 0]])
+
+
+def thickest(r: Map, xy: np.ndarray, volume: np.ndarray) -> float:
+    """Highest pile that volumes (mm3) lying at xy make, as a mean over 30 mm."""
+    i, j = r.cells(xy)
+    m = np.bincount(i * r.n[1] + j, volume, r.n[0] * r.n[1]).reshape(r.n) / CELL ** 2
+    for ax in (0, 1):                                       # the rim of a Map is empty, so nothing wraps around
+        m = (m + np.roll(m, 1, ax) + np.roll(m, -1, ax)) / 3.0
+    return float(m.max())
 
 
 # ------------------------------------------------------------------ folding

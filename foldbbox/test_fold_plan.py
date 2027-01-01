@@ -550,6 +550,37 @@ def test_live_cloth_at_any_step():
             assert all(abs(a - b) < 5 for a, b in zip(size, exact)) and size[2] > exact[2] - 0.2, (k, size, exact)
 
 
+def test_messages_in_other_units():
+    """A message is put into words when it is read, so it follows the unit shown without folding again."""
+    unit = [25.4, "in"]
+    r = fp.PlanRun(plan(["board"], board=(1200, 300, 2)), fmt=lambda v: f"{v / unit[0]:.2f} {unit[1]}").finish()
+    assert "47.24 in" in r.error[1] and "39.37 in" in r.error[1], r.error
+    unit[:] = 10.0, "cm"
+    assert "120.00 cm" in r.error[1] and "120.00 cm" in r.summary()["error"]["message"]
+    assert "1200 mm" in str(r.failed[1])
+
+
+def test_shown_height_is_the_average_of_flat_and_tallest():
+    def run(loft, line=False):
+        p = fp.default_plan()
+        p["cloth"]["loft"] = loft
+        if line:
+            p["steps"] = [{"kind": "half", "side": "right"}, dict(fp.new_step("line"), a=[700.0, 2540.0], b=[1140.0, 2100.0], flip="L")]
+        r = fp.PlanRun(fp.normalise(p)).finish()
+        assert r.ok, r.error
+        return r
+    for line, tol in ((False, 0.05), (True, 0.1)):
+        flat, loose = run(1.0, line), run(1.5, line)
+        for a, b in zip(flat.states, loose.states):
+            assert abs(b["flat_h"] - a["bbox"][2]) < tol, (line, b["flat_h"], a["bbox"])    # looseness takes no part in it
+            assert b["shown"][:2] == b["bbox"][:2]
+            assert abs(b["shown"][2] - 0.5 * (b["flat_h"] + b["bbox"][2])) < 1e-9
+        assert loose.bbox[2] > loose.shown[2] > loose.states[-1]["flat_h"]
+    q = loose.summary()
+    assert q["bbox_mm"]["h"] == round(loose.bbox[2], 1) == q["height_mm"]["max"]
+    assert q["height_mm"]["shown"] == round(loose.shown[2], 1) == q["stages"][-1]["height_mm"]["shown"]
+
+
 if __name__ == "__main__":
     want, bad = sys.argv[1:], 0
     for n, f in list(globals().items()):

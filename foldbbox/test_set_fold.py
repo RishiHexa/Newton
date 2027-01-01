@@ -25,9 +25,9 @@ def saved(name):
 
 @functools.lru_cache
 def bare_set():
-    """The set of the video before its sleeve."""
+    """The set of the video, without a sleeve."""
     p = fp.load_plan(os.path.join(fp.MY_RUNS, "152tc-set.json"))
-    p["steps"] = [s for s in p["steps"] if s["kind"] != "sleeve"]
+    assert all(s["kind"] != "sleeve" for s in p["steps"])
     r = fp.PlanRun(p).finish()
     assert r.ok, r.error
     return r
@@ -161,7 +161,7 @@ def sleeved(**k):
 
 
 def test_the_sleeve_presses_the_pack():
-    a, b = bare_set().bbox, saved("152tc-set")
+    a, b = bare_set().bbox, sleeved(height=80.0)
     q = b.states[-1]["sleeve"]
     print("    %.1f -> %.1f mm, layers alone %.1f mm, %.1f kPa" % (a[2], b.bbox[2], q["solid"], q["kpa"]))
     assert abs(b.bbox[2] - 80.6) < 0.01 and abs(b.bbox[0] - a[0] - 0.6) < 0.01 and abs(b.bbox[1] - a[1]) < 0.01
@@ -205,7 +205,7 @@ def test_sleeve_messages():
 
 
 def test_soft_cloth_stays_in_the_sleeve():
-    st = saved("152tc-set").states[-1]
+    st = sleeved(height=80.0).states[-1]
     s = ff.MeshCloth(st, float(st["th"][0]), soft=0.3)
     while not s.settled:
         s.step(10)
@@ -283,6 +283,52 @@ def test_press_and_close_messages():
         assert r.error and word in r.error[1], (steps, r.error)
     r = fp.PlanRun(fp.normalise({"steps": [press]})).finish()
     assert "only be used in a set" in r.error[1]
+
+
+def test_shown_height_of_bags_and_sets():
+    r = saved("152tc-pillowcases")
+    layers = ff.layer_map(r.packet.x, r.packet.sheet.faces).m.max()
+    assert abs(r.states[-1]["flat_h"] - 0.35 * layers) < 0.02 * r.bbox[2]
+    r = bare_set()
+    flat = r.states[-1]["flat_h"]
+    assert sum(r.packet.stack(-1e9, 1e9)) <= flat < r.bbox[2]
+    assert abs(r.shown[2] - 0.5 * (flat + r.bbox[2])) < 1e-9
+    held, loose = sleeved(height=80.0), sleeved(height=200.0)
+    assert held.shown == held.bbox                          # the sleeve sets the height
+    paper = 2.0 * loose.states[-1]["sleeve"]["paper"]
+    assert abs(loose.shown[2] - r.shown[2] - paper) < 0.1
+
+
+def test_a_kind_of_cloth_has_one_colour_in_every_run():
+    import cloth_labels as cl
+    plan = fp.load_plan(os.path.join(fp.MY_RUNS, "300tc-set.json"))
+    r = fp.PlanRun(plan).finish()
+    assert r.ok and r.packet.kinds == ["flat", "cases", "fitted"]       # also after the end was opened again
+    both = cl.looks("set", r.packet.kinds)
+    assert [both[k][0] for k in range(3)] == ["Flat sheet", "Pillowcases", "Fitted sheet"]
+    alone = [cl.looks("flat"), cl.looks("cases", cases=2), cl.looks("fitted")]
+    assert [both[k][1] for k in range(3)] == [q[0][1] for q in alone]
+    # the colour goes with the cloth, not with its place in the pile
+    turned = cl.looks("set", ["fitted", "flat", "flat"])
+    assert turned[0] == both[2] and turned[1] == ("Flat sheet 1", both[0][1]) and turned[2][1] != turned[1][1]
+    six = [v for k, v in cl.looks("cases", cases=6).items() if k >= 0]
+    assert len(set(six)) == 6 == len({c for _, c in six})
+
+
+def test_what_is_covered_is_called_hidden():
+    """Two squares over each other, seen from above: the lower one only shows where it sticks out."""
+    import warp as wp
+    import cloth_labels as cl
+
+    def square(x0, x1, z, k):
+        V = np.array([[x0, -1, z], [x1, -1, z], [x1, 1, z], [x0, 1, z]], np.float32)
+        return (wp.array(V, dtype=wp.vec3), wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32), wp.array([k, k], dtype=int))
+    eye = np.array([0.0, 0.0, 10.0])
+    X, Y = np.meshgrid(np.linspace(-3, 3, 64), np.linspace(-3, 3, 64))
+    ray = np.stack([X, Y, 0 * X], -1) - eye
+    ray /= np.linalg.norm(ray, axis=2, keepdims=True)
+    f = cl.Finder([square(-1, 1, 1.0, 0), square(-1, 2, 0.5, 1), square(-0.5, 0.5, 0.2, -1)])
+    assert f.seen(eye, ray) == {0, 1}               # the last one is covered
 
 
 if __name__ == "__main__":

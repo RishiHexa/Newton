@@ -50,7 +50,7 @@ import warp as wp
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fold_bbox import Params  # noqa: E402
 from fold_line import LineFold, k_line_hinge, line_frame, sample  # noqa: E402
-from fitted_fold import Cases, FittedPacket, settle as settle_fitted  # noqa: E402
+from fitted_fold import Cases, FittedPacket, Map, settle as settle_fitted, solid_height, thickest  # noqa: E402
 from set_fold import SetPacket, body  # noqa: E402
 from fold_warp import _FIELDS_F, _FIELDS_I, WarpFold  # noqa: E402
 
@@ -64,7 +64,14 @@ MAX_FOLDS = 60
 
 
 class PlanError(ValueError):
-    """A plan that cannot be folded. The message is written for the person using the app."""
+    """A plan that cannot be folded. The message is written for the person using the app: a text, or a function of
+    a length formatter (see mm_text) that returns it, so the app can show its lengths in any unit."""
+
+    def text(self, fmt) -> str:
+        return self.args[0](fmt) if self.args and callable(self.args[0]) else super().__str__()
+
+    def __str__(self) -> str:
+        return self.text(mm_text)
 
 
 # ------------------------------------------------------------------ plan data
@@ -136,12 +143,13 @@ def video_clean_plan() -> dict:
     return d
 
 
-# ready-made runs: button, plan, tooltip
+# ready-made runs: button, plan, tooltip (a text, or a function of a length formatter)
 RUNS = [
     ("Best case", start_plan, "Board size and position that fold level everywhere"),
-    ("Centred", centred_plan, "A longer board, 224 x 488 mm, in the middle of the cloth"),
+    ("Centred", centred_plan, lambda fmt: f"A longer board, {fmt(224)} x {fmt(488)}, in the middle of the cloth"),
     ("Real run", video_plan, "The hand fold in the reference video, step by step"),
-    ("Estimate run", video_clean_plan, "The video's sheet with a 245 x 370 mm board, rolled up fully: level everywhere"),
+    ("Estimate run", video_clean_plan,
+     lambda fmt: f"The video's sheet with a {fmt(245)} x {fmt(370)} board, rolled up fully: level everywhere"),
 ]
 
 
@@ -359,7 +367,7 @@ def is_fitted(plan: dict) -> bool:
 def check_cases(plan: dict):
     s = plan["sheet"]
     if min(s["w"], s["l"]) < 100 or max(s["w"], s["l"]) > 1500:
-        raise PlanError("A pillowcase must be between 100 and 1500 mm wide and long.")
+        raise PlanError(lambda fmt: f"A pillowcase must be between {fmt(100)} and {fmt(1500)} wide and long.")
     if s["cases"] > 6:
         raise PlanError("At most 6 pillowcases can be folded together.")
 
@@ -369,7 +377,8 @@ def check_fitted(plan: dict):
     s = plan["sheet"]
     room = min(s["w"], 0.5 * s["l"])
     if not 100 <= s["drop"] <= 0.45 * room:
-        raise PlanError(f"The wall of a fitted sheet this size must be between 100 and {0.45 * room:.0f} mm high.")
+        raise PlanError(lambda fmt: f"The wall of a fitted sheet this size must be between {fmt(100)} and "
+                                    f"{fmt(round(0.45 * room))} high.")
     if s["w"] * s["l"] > 9.0e6:
         raise PlanError("This fitted sheet is too large to fold here (more than 9 square metres).")
 
@@ -387,9 +396,9 @@ def plan_params(plan: dict) -> Params:
     if not res > 0:
         raise PlanError("Precision must be more than 0.")
     if (s["w"] / res) * (s["l"] / res) > MAX_CELLS:
-        raise PlanError(f"A sheet this large needs a coarser precision than {res:g} mm. Set it to Automatic.")
+        raise PlanError(lambda fmt: f"A sheet this large needs a coarser precision than {fmt(res)}. Set it to Automatic.")
     if min(s["w"], s["l"]) < 4 * res:
-        raise PlanError(f"The sheet is too small for a precision of {res:g} mm. Set it to Automatic.")
+        raise PlanError(lambda fmt: f"The sheet is too small for a precision of {fmt(res)}. Set it to Automatic.")
     bw, bl = board_size(plan)
     return Params(sheet_w=s["w"], sheet_l=s["l"], cloth_t=s["t"], loft=c["loft"], board_w=bw, board_l=bl,
                   board_t=b["t"], board_dx=b["dx"], board_dy=b["dy"], prefold="", order="", roll="", board_fold="",
@@ -576,7 +585,7 @@ class Packet:
         b = self.grid.board_rect()
         return b[2 * axis] * self.p.res, b[2 * axis + 1] * self.p.res
 
-    def place_board(self, dx: float, dy: float, bw: float, bl: float, fmt, left=None, front=None):
+    def place_board(self, dx: float, dy: float, bw: float, bl: float, left=None, front=None):
         h = self.p.res
         if left is not None:       # from the cloth's edge: stays put when the sheet or board size changes
             dx = left + 0.5 * bw - 0.5 * (self.ext(0)[1] - self.ext(0)[0])
@@ -591,11 +600,11 @@ class Packet:
             a = round(((lo + hi) / h - n) / 2 + off / h) * h
             b = a + n * h
             if n * h > hi - lo + 1e-3:
-                raise PlanError(f"The board is {fmt(n * h)} across here, but the cloth is only {fmt(hi - lo)}. "
-                                "Use a smaller board, turn it, or place it before this fold.")
+                raise PlanError(lambda fmt: f"The board is {fmt(n * h)} across here, but the cloth is only "
+                                            f"{fmt(hi - lo)}. Use a smaller board, turn it, or place it before this fold.")
             for over, side in ((lo - a, names[axis][0]), (b - hi, names[axis][1])):
                 if over > 1e-3:
-                    raise PlanError(f"The board hangs {fmt(over)} over the {side} edge of the cloth.")
+                    raise PlanError(lambda fmt: f"The board hangs {fmt(over)} over the {side} edge of the cloth.")
             rect.append((a, n))
         if self.free is None:
             g = self.grid
@@ -958,7 +967,7 @@ def _body(file: str, undo: int = 0):
         while run.advance():
             yield None
         if not run.ok:
-            raise PlanError(f"{plan['name']} cannot be folded. {run.error[1]}")
+            raise PlanError(lambda fmt: f"{plan['name']} cannot be folded. {run.failed[1].text(fmt)}")
         while len(_bodies) >= 8:
             del _bodies[next(iter(_bodies))]
         if undo and (len(run.states) <= undo or run.states[-undo]["rec"] is None):
@@ -972,12 +981,21 @@ def mm_text(v: float) -> str:
     return f"{v:.0f} mm" if abs(v - round(v)) < 0.05 else f"{v:.1f} mm"
 
 
+def shown_size(st: dict) -> tuple[float, float, float]:
+    """The size people are shown. Its height is the average of the tallest point (bbox) and of the same layers without
+    air and wrinkles (flat_h). A sleeve that holds the pack down sets the height itself."""
+    x, y, h = st["bbox"]
+    held = st.get("sleeve") and not st["sleeve"]["spare"]
+    return x, y, h if held else 0.5 * (h + st["flat_h"])
+
+
 class PlanRun:
     """Runs a plan one fold at a time, so an app can stay responsive: call advance() until done.
 
     states     flat sheet, then one entry per fold (and one for the board). Each is an engine state plus
-               "step" (index in plan["steps"], -1 = flat sheet), "bbox" (x, y, h) and "rec" (the fold line)
-    error      None, or (step index, message). Earlier states stay valid."""
+               "step" (index in plan["steps"], -1 = flat sheet), "bbox" (x, y, h) and "rec" (the fold line),
+               "flat_h" (height without air and wrinkles) and "shown" (the size to show, see shown_size)
+    error      None, or (step index, message in the units of fmt). Earlier states stay valid."""
 
     def __init__(self, plan: dict, device=None, fmt=mm_text, light: bool = False):
         self.light = light                      # sizes only: no 3D states (several times faster)
@@ -985,7 +1003,7 @@ class PlanRun:
         self.mesh = self.kind != "flat"         # folded on its own mesh, not on the grid
         self.plan, self.fmt = copy.deepcopy(plan), fmt
         self.states: list[dict] = []
-        self.error: tuple[int, str] | None = None
+        self.failed: tuple[int, PlanError] | None = None
         self.done, self.shape, self.params, self.packet = False, (0, 0), None, None
         self._it = self._go(device)
 
@@ -998,7 +1016,7 @@ class PlanRun:
         except StopIteration:
             self.done = True
         except PlanError as ex:
-            self.error, self.done = (self._step, str(ex)), True
+            self.failed, self.done = (self._step, ex), True
         return not self.done
 
     def finish(self) -> "PlanRun":
@@ -1007,12 +1025,21 @@ class PlanRun:
         return self
 
     @property
+    def error(self) -> tuple[int, str] | None:
+        return None if self.failed is None else (self.failed[0], self.failed[1].text(self.fmt))
+
+    @property
     def ok(self) -> bool:
-        return self.done and self.error is None
+        return self.done and self.failed is None
 
     @property
     def bbox(self):
         return self.states[-1]["bbox"] if self.states else None
+
+    @property
+    def shown(self):
+        """The finished size to show. bbox keeps the height of the tallest point."""
+        return self.states[-1]["shown"] if self.states else None
 
     def _push(self, rec, final: bool = False):
         # cloth-like: the collision fix takes seconds, so only the finished packet gets it (stages: check only)
@@ -1024,7 +1051,23 @@ class PlanRun:
         st = self.packet.state()
         x0, x1, y0, y1, h = st["bbox_extents_mm"]
         st.update(step=self._step, rec=rec, bbox=(x1 - x0, y1 - y0, h))
+        st["flat_h"] = min(h, self._flat_height(st))
+        st["shown"] = shown_size(st)
         self.states.append(st)
+
+    def _flat_height(self, st: dict) -> float:
+        """Height of the thickest place without air and wrinkles: cloth and board there x their own thickness."""
+        p = self.params
+        if self.mesh:
+            solid = self.packet.solid if self.kind == "set" else st["solid"]
+            paper = 2.0 * st["sleeve"]["paper"] if st.get("sleeve") else 0.0
+            return solid_height(st["pos"], st["faces"], solid) + paper
+        on, n = np.asarray(st["flat"]) == 1, len(st["pos"])
+        solid = np.where(np.arange(len(on)) < n, p.cloth_t, p.board_t)[on]
+        if "pile" in st:
+            return float(np.bincount(st["pile"][on], solid).max())
+        xy = np.asarray(st["foot_xy"], float)[on]           # after an angled fold the points are on no common grid
+        return thickest(Map(xy), xy, solid * p.res ** 2)
 
     def _go(self, device):
         self._step = -1
@@ -1052,7 +1095,7 @@ class PlanRun:
             self._step = i
             if s["kind"] == "board" and not self.mesh:
                 b = self.plan["board"]
-                pk.place_board(b["dx"], b["dy"], p.board_w, p.board_l, self.fmt, b["left"], b["front"])
+                pk.place_board(b["dx"], b["dy"], p.board_w, p.board_l, b["left"], b["front"])
                 self._push(None)
                 yield
                 continue
@@ -1112,11 +1155,15 @@ class PlanRun:
     def summary(self) -> dict:
         def r(b):
             return {"x": round(b[0], 1), "y": round(b[1], 1), "h": round(b[2], 1)}
+
+        def heights(s):                                     # bbox_mm keeps the tallest point
+            return {"flat": round(s["flat_h"], 1), "max": round(s["bbox"][2], 1), "shown": round(s["shown"][2], 1)}
         rows = [{"step": s["step"] + 1, "action": {"fitted": "Halved fitted sheet", "cases": "Pillowcases"}.get(self.kind, "Flat sheet")
                  if s["step"] < 0 else
-                 describe(self.plan["steps"][s["step"]], self.fmt), "bbox_mm": r(s["bbox"])} for s in self.states]
+                 describe(self.plan["steps"][s["step"]], self.fmt), "bbox_mm": r(s["bbox"]),
+                 "height_mm": heights(s)} for s in self.states]
         end = self.states[-1] if self.states else {}
-        return {"bbox_mm": r(end["bbox"]) if self.ok else None, "complete": self.ok,
+        return {"bbox_mm": r(end["bbox"]) if self.ok else None, "height_mm": heights(end) if self.ok else None, "complete": self.ok,
                 "error": None if self.error is None else {"step": self.error[0] + 1, "message": self.error[1]},
                 "folds": sum(s["rec"] is not None for s in self.states), "stages": rows,
                 "eased_mm": list(self.packet.eased) if self.packet else [],
@@ -1150,7 +1197,7 @@ class CleanFold:
 
     def __init__(self, plan: dict, fmt=mm_text, reach: float = 0.2):
         self.old, self.fmt, self.reach = copy.deepcopy(plan), fmt, reach
-        self.plan, self.message, self.done, self.tried = None, "", False, 0
+        self.plan, self.note, self.done, self.tried = None, PlanError(""), False, 0
         self._it = self._go()
 
     def advance(self) -> bool:
@@ -1160,8 +1207,12 @@ class CleanFold:
             except StopIteration:
                 self.done = True
             except PlanError as ex:
-                self.message, self.done = str(ex), True
+                self.note, self.done = ex, True
         return not self.done
+
+    @property
+    def message(self) -> str:
+        return self.note.text(self.fmt)
 
     def finish(self) -> "CleanFold":
         while self.advance():
@@ -1188,7 +1239,7 @@ class CleanFold:
             raise PlanError("Place the board first.")
         now = PlanRun(self.old, light=True).finish()
         if not now.ok:
-            raise PlanError(now.error[1])
+            raise now.failed[1]
         yield
         uneven(now)
         high = float(now.packet.grid.H.numpy().max()) + 1.4 * now.packet.grid.th_cloth     # not thicker than now
@@ -1208,12 +1259,13 @@ class CleanFold:
             raise PlanError("This plan does not fold with any board of a similar size.")
         q, left, size, r = found
         if left > 2 * r + 1e-6:
-            raise PlanError(f"No board within {self.reach:.0%} of this size gives full layers everywhere. "
-                            f"The best is {self.fmt(size[0])} x {self.fmt(size[1])}.")
+            raise PlanError(lambda fmt: f"No board within {self.reach:.0%} of this size gives full layers everywhere. "
+                                        f"The best is {fmt(size[0])} x {fmt(size[1])}.")
         self.plan = q
-        short = f" One layer still ends {self.fmt(left)} short." if left else ""
-        self.message = (f"Board {self.fmt(q['board']['w'])} x {self.fmt(q['board']['l'])} at the front left corner "
-                        f"(was {self.fmt(self.old['board']['w'])} x {self.fmt(self.old['board']['l'])}).{short}")
+        new, old = q["board"], self.old["board"]
+        self.note = PlanError(lambda fmt: f"Board {fmt(new['w'])} x {fmt(new['l'])} at the front left corner "
+                                          f"(was {fmt(old['w'])} x {fmt(old['l'])})."
+                                          + (f" One layer still ends {fmt(left)} short." if left else ""))
 
     def _search(self, r: float, before: list, high: float, reach: float):
         """Best board on one grid size: yields None while searching, then (plan, leftover, size, grid)."""
@@ -1221,7 +1273,7 @@ class CleanFold:
         self.grid = 0.0 if auto else r
         cloth = PlanRun(dict(self.old, cloth=dict(self.old["cloth"], res=self.grid), steps=before), light=True).finish()
         if not cloth.ok:
-            raise PlanError(cloth.error[1])
+            raise cloth.failed[1]
         cloth = [cloth.packet.ext(k)[1] - cloth.packet.ext(k)[0] for k in (0, 1)]
         size = [max(1, round(v / r)) * r for v in board_size(self.old)]
         last = None
@@ -1398,12 +1450,13 @@ def main(argv=None) -> int:
     else:
         for r in s["stages"]:
             b = r["bbox_mm"]
-            print(f"{r['step']:>3}  {r['action']:<46}{b['x']:>8.1f} x {b['y']:>7.1f} x {b['h']:>5.1f} mm")
+            print(f"{r['step']:>3}  {r['action']:<46}{b['x']:>8.1f} x {b['y']:>7.1f} x {r['height_mm']['shown']:>5.1f} mm")
         if s["error"]:
             print(f"Stopped at step {s['error']['step']}: {s['error']['message']}")
         else:
-            b = s["bbox_mm"]
-            print(f"\nFinished size: {b['x']:.1f} x {b['y']:.1f} x {b['h']:.1f} mm")
+            b, h = s["bbox_mm"], s["height_mm"]
+            print(f"\nFinished size: {b['x']:.1f} x {b['y']:.1f} x {h['shown']:.1f} mm")
+            print(f"Height without air and wrinkles {h['flat']:.1f} mm, tallest point {h['max']:.1f} mm")
             if s["sleeve"]:
                 print(sleeve_text(s["sleeve"]))
     return 0 if s["complete"] else 1

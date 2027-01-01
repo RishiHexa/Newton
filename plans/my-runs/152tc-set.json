@@ -42,25 +42,20 @@
     {
       "kind": "place",
       "run": "152tc-pillowcases.json",
-      "at": "front",
+      "at": "distance",
+      "dist": 25.0,
       "turned": false
     },
     {
       "kind": "place",
       "run": "152tc-fitted-sheet.json",
-      "at": "front",
+      "at": "distance",
+      "dist": 25.0,
       "turned": false
     },
     {
-      "kind": "half",
-      "side": "back",
-      "times": 1
-    },
-    {
-      "kind": "sleeve",
-      "height": 80.0,
-      "band": 140.0,
-      "paper": 0.3
+      "kind": "close",
+      "side": "back"
     }
   ],
   "format": "fold-plan",

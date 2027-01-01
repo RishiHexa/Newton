@@ -1,4 +1,4 @@
-# Wellspun
+# Welspun
 
 Tells you the finished size (width, length, height) of a sheet folded around a board, before anyone folds it.
 
@@ -14,7 +14,7 @@ The four buttons at the top left load a ready-made run:
 - **Best case:** as above.
 - **Centred:** a longer board, 224 x 488 mm, in the middle of the cloth. Also level everywhere.
 - **Real run:** the hand fold in the reference video, in its order. Its sizes are estimates from the footage.
-  Measured in the video: about 240 x 275 x 45 mm. Layer looseness is set to match that height.
+  Measured in the video: about 240 x 275 x 45 mm. Layer looseness is set so the tallest point matches that height.
 - **Estimate run:** the same sheet with a 245 x 370 mm board, rolled up fully. Level everywhere.
 
 *Reset* returns to the run you opened or saved last. A board position is kept as the distance from the cloth's left and front edges, or centred.
@@ -24,7 +24,10 @@ The four buttons at the top left load a ready-made run:
    sequence and drag the board on the top view.
 3. **Fold sequence:** *Add a fold*, then click a step to change it. Drag steps to reorder them, or use Up and Down.
    *Templates* holds ready-made sequences.
-4. **Finished size** updates after every change.
+4. The finished size, next to the step buttons on the last step, updates after every change.
+
+*Units* at the top right shows and takes every length in mm, cm or inches. It changes only what is shown: plans are
+saved and folded in mm, whatever the unit. The app starts in mm; `--unit in` or `--unit cm` starts it in another one.
 
 ### Define your own run
 
@@ -64,6 +67,15 @@ Left-drag turns the 3D view, right-drag moves it, the wheel zooms. Blue is the b
 magenta the fold line.
 
 **Export result** writes `exports/<plan>-<time>/`: `result.json`, `steps.csv`, `plan.json` and `view.png`.
+Sizes are in mm; in cm or inches, `steps.csv` has them in that unit as well, in extra columns.
+
+### Colours and names
+
+*Colour items* above the 3D view (*Colour layers* for a fitted sheet) gives every cloth its colour, with its name at
+the top of the picture. A kind of cloth has the same colour in every run, alone or in a set: flat sheet green,
+pillowcases yellow, fitted sheet red, stiffener blue. Several of one kind are shades of that colour. A name that ends
+in "hidden" belongs to something that cannot be seen from this side: turn the packet or press *See through*. Colours
+stay on when you open another run. They are not part of a plan and change no size.
 
 ### Fitted sheets
 
@@ -75,12 +87,13 @@ In the video the front end stops short, which leaves a ledge in the packet.
   That shape is simulated once as soft cloth. The 152 x 203 x 35 cm one is stored; another size takes about 5 s.
 - *Fold in half*, *Fold a flap* and drawn lines at any angle work as on a flat sheet. The folds are exact and stiff,
   and carry the gathers with them. There is no board for a fitted sheet yet.
-- *Colour layers* shows the outer panel blue, inner panel orange, inner walls red and outer walls green.
+- *Colour layers* shows the outer panel, inner panel, inner walls and outer walls in shades of red, each with its name.
 - *Turn into cloth* loosens the step on screen and lets it settle, in about 7 s. All layers are carried by one shared
   movement, so they do not pass through each other, also where they stand on edge in a fold. About 0.7 % of the mesh
   edges still cross another layer, at the gathered rim of the starting sheet; in the finished block it is about 2 %.
 - Width and length follow from the fold lines. The height does not predict anything: it is layers x thickness x
   *Layer looseness*, and more where few layers lie over each other. Looseness 1.8 is set to look like the video.
+  The height shown is lower than that pile, see *What the number depends on*.
 
 ### Pillowcases
 
@@ -99,17 +112,23 @@ back end over them.
 - The first run lies at the bottom. A fold goes around the pile, so the strip closes over the others like a book cover.
   The fold line may only cross one of the runs.
 - A set keeps the names of the run files, not copies. Save a change to a run, open the set again, and it follows.
-- *Colour items* shows each run in its own colour, stiffeners blue. *Turn into cloth* takes 15 to 30 s for a full set.
+- *Colour items* shows the flat sheet green, pillowcases yellow, the fitted sheet red and stiffeners blue, each with its
+  name. *Turn into cloth* takes 15 to 30 s for a full set.
 - The height is the sum of the runs as folded, so it is loose. The settled height is lower.
 - *Press the pile* takes the air out by hand before the set is closed. Looseness 1 means the layers lie on each other.
 - *Close an end tight* folds an end of the first run up the side of the pile and over it, without a loop of air. *Fold a
-  flap* and *Fold in half* still go around in a wide curve, as in *152TC set*.
+  flap* and *Fold in half* still go around in a wide curve. *152TC set* is closed tight,
+  with the pillowcases and fitted sheet 25 mm from the front end, so the strip's two ends finish level.
 - *Open the end again* undoes the last fold of the first run, right after it is placed. *Distance* places a run a set
   number of mm from the front end.
 - *300TC set* follows `reference_video/300TC.mp4` from 2:39: one end of the flat sheet is opened, the pillowcases and
   the fitted sheet go on it, that end goes over them, and the end that stayed folded covers all of it. Nothing is
   pressed. Fold depths, cloth thickness (0.35 mm) and stiffener (190 x 640 mm) are estimates. The fabric bag, side
   stiffeners and paper band are left out.
+- *500TC King set* is a 110 x 104 in flat sheet, a 76 x 80 x 17 in fitted sheet and four 20 x 40 in pillowcases, folded in
+  the order of `reference_video/500TC.mp4` and closed like the 300TC set. The stiffener (250 x 820 mm) is chosen so that the
+  strip's last end finishes level. Cloth thickness (0.35 mm) and looseness are those of the 300TC runs, not measured. The
+  bag, side stiffeners and paper band are left out. The size sheet gives 35.5" x 25.5" after folding, read here as cm.
 - *See through* shows the stiffener solid. *Natural drape* under *Cloth and accuracy* makes *Turn into cloth* sink the
   layers to the cloth's own thickness and softens cloth without a stiffener. It is on for the 300TC runs only.
 - *Put on the sleeve* is the last step: a paper band around the width. Type its inside height, the width of the band and
@@ -118,10 +137,15 @@ back end over them.
     that squeezes the layers, from the cloth thickness and *Fabric softness*. A sleeve that is too low is refused.
   - The whole pack goes down evenly, because the stiffener spreads the pressure. Without one, the ends beside the band
     stand higher in reality. The sleeve fits the width of the pack; it does not make it narrower.
-  - The 80 mm of *152TC set* is an estimate from the video, good to about 75 to 90 mm. Measure a real sleeve.
+  - It starts at 80 mm, an estimate from the 152TC video, good to about 75 to 90 mm. Measure a real sleeve.
+    *152TC set* itself is shown without a sleeve.
 
 ## What the number depends on
 
+- The height shown is the average of two: the tallest point of the folded packet with its air and wrinkles (the orange
+  box), and the thickest place without them (layers x cloth thickness, plus boards). Both are in the exports: `height` is
+  the tallest point, `height without air` and `height shown` are the others. With looseness 1 and no gathers they are
+  equal. A sleeve that holds the pack down sets the height itself. *Turn into cloth* shows its own tallest point.
 - Height is mostly *number of layers x cloth thickness*. The 0.35 mm default is an estimate from the reference
   video, not a measurement. Measure a pressed stack of the real cloth and divide by the number of layers.
 - The packet is pressed after each fold, so no air stays between layers. Turn this off under *Cloth and accuracy*
@@ -131,7 +155,7 @@ back end over them.
 - *Turn into cloth* (above the 3D view) loosens the fold on screen and lets it settle as soft cloth, live. *Again*
   repeats it, *Exact fold* goes back. Only the real folds keep their bend, so the cloth spans hollows.
   It shows how the packet looks and is not measured against real cloth: the creases are random and
-  add 1 to 2.5 mm of height, so take the size from *Finished size*.
+  add 1 to 2.5 mm of height, so take the size from *Exact fold*.
 - `foldbbox/fold_plan.py plan.json --compare DIR` (command line) folds a plan three ways: exact, cloth-like, and with
   Newton cloth physics.
 - *Cloth and accuracy* has four sliders for the live cloth. None of them changes the finished size (softness decides
